@@ -42,30 +42,24 @@ jobs:
         run: |
           python3 - <<'EOF'
           import os
+          import re
 
           with open("buildozer.spec", "r", encoding="utf-8") as f:
               content = f.read()
 
-          replacements = {
-              "# android.keystore =": "android.keystore = keystore/release.keystore",
-              "# android.keyalias = android_release": f"android.keyalias = {os.environ['KS_ALIAS']}",
-              "# android.keyalias = voicestudio": f"android.keyalias = {os.environ['KS_ALIAS']}",
-              "# android.keystore_password =": f"android.keystore_password = {os.environ['KS_PASS']}",
-              "# android.keyalias_password =": f"android.keyalias_password = {os.environ['KEY_PASS']}",
+          settings = {
+              "android.keystore": "keystore/release.keystore",
+              "android.keyalias": os.environ["KS_ALIAS"],
+              "android.keystore_password": os.environ["KS_PASS"],
+              "android.keyalias_password": os.environ["KEY_PASS"],
           }
 
-          for old, new in replacements.items():
-              if old in content:
-                  content = content.replace(old, new)
-
-          if "android.keystore =" not in content:
-              content += f"\nandroid.keystore = keystore/release.keystore\n"
-          if "android.keyalias =" not in content:
-              content += f"android.keyalias = {os.environ['KS_ALIAS']}\n"
-          if "android.keystore_password =" not in content:
-              content += f"android.keystore_password = {os.environ['KS_PASS']}\n"
-          if "android.keyalias_password =" not in content:
-              content += f"android.keyalias_password = {os.environ['KEY_PASS']}\n"
+          for key, val in settings.items():
+              pattern = rf"(?m)^#?\s*{re.escape(key)}\s*=.*$"
+              if re.search(pattern, content):
+                  content = re.sub(pattern, lambda _m, k=key, v=val: f"{k} = {v}", content, count=1)
+              else:
+                  content = content.replace("[app]", f"[app]\n{key} = {val}", 1)
 
           with open("buildozer.spec", "w", encoding="utf-8") as f:
               f.write(content)
@@ -80,15 +74,17 @@ jobs:
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
           java -version
 
-      - name: Cache Buildozer and Android SDK/NDK
+      - name: Cache Android SDK and NDK
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.buildozer
-            .buildozer
-          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v7-${{ hashFiles('buildozer.spec') }}
-          restore-keys: |
-            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v7-
+          path: ~/.buildozer
+          key: sdk-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v8
+
+      - name: Cache Buildozer project build
+        uses: actions/cache@v4
+        with:
+          path: .buildozer
+          key: proj-cache-${{ runner.os }}-v8-${{ hashFiles('buildozer.spec') }}
 
       - name: Install Buildozer and Cython
         run: |
@@ -139,7 +135,7 @@ jobs:
           echo "Build tools: $BUILD_TOOLS_DIR"
 
           if [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            ALIGNED_APK="bin/voicestudio-signed-aligned.apk"
+            ALIGNED_APK="bin/voicestudio-aligned-tmp.apk"
             "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_PATH" "$ALIGNED_APK"
             "$BUILD_TOOLS_DIR/apksigner" sign \
               --ks keystore/release.keystore \
@@ -148,6 +144,7 @@ jobs:
               --key-pass "pass:$KEY_PASS" \
               --out "bin/voicestudio-release-signed.apk" \
               "$ALIGNED_APK"
+            rm -f "$ALIGNED_APK"
             "$BUILD_TOOLS_DIR/apksigner" verify --verbose "bin/voicestudio-release-signed.apk"
           fi
 
