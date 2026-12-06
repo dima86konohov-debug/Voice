@@ -1,4 +1,4 @@
-[app]
+[pp]
 
 # (str) Title of your application
 title = Voice Studio
