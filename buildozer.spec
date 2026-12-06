@@ -23,7 +23,7 @@ version = 0.2.0
 
 # (list) Application requirements
 # comma separated e.g. requirements = sqlite3,kivy
-requirements = python3,kivy,android,pyjnius,openssl,certifi,idna,aiohttp,multidict,yarl,frozenlist,edge-tts
+requirements = python3,kivy,android,pyjnius,openssl,certifi,idna,aiohttp,multidict,yarl,frozenlist,aiosignal,async-timeout,attrs,charset-normalizer==2.1.1,tabulate,typing-extensions,edge-tts
 
 # (str) Presplash of the application
 #presplash.filename = %(source.dir)s/data/presplash.png
@@ -60,6 +60,9 @@ android.archs = arm64-v8a, armeabi-v7a
 
 # (str) Release artifact format: apk or aab
 android.release_artifact = apk
+
+# Python for android (p4a) specific
+p4a.branch = v2024.01.21
 
 # (str) Keystore settings (filled automatically by GitHub Actions workflow from Secrets)
 # android.keystore =
