@@ -261,16 +261,14 @@ class VoiceStudioApp(App):
         )
 
         # Верхняя строка статуса и счётчика символов
-        top_info = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(8))
+        top_info = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
         self.status_lbl = Label(
             text="Загрузка голосов...",
             halign='left',
             valign='middle',
-            font_size=sp(13),
+            font_size=sp(12),
             color=(0.78, 0.84, 0.93, 1),
-            size_hint_x=0.72,
-            shorten=True,
-            shorten_from='right',
+            size_hint_x=0.76,
         )
         self.status_lbl.bind(size=self._sync_label_text_size)
 
@@ -278,9 +276,9 @@ class VoiceStudioApp(App):
             text="0 симв.",
             halign='right',
             valign='middle',
-            font_size=sp(13),
+            font_size=sp(12),
             color=(0.62, 0.69, 0.78, 1),
-            size_hint_x=0.28,
+            size_hint_x=0.24,
         )
         self.chars_lbl.bind(size=self._sync_label_text_size)
 
@@ -650,7 +648,6 @@ class VoiceStudioApp(App):
                     "obj": Locale(code),
                 })
         else:
-            # Всегда добавляем удобный системный RU-фолбэк
             offline_items.insert(0, {
                 "label": "[Офлайн] RU | Системный по умолчанию (ru-RU)",
                 "type": "offline_locale",
@@ -1189,10 +1186,11 @@ class VoiceStudioApp(App):
 
         if sdk_int >= 29:
             MediaStoreDownloads = autoclass('android.provider.MediaStore$Downloads')
+            Files = autoclass('java.nio.file.Files')
             values = ContentValues()
-            values.put(MediaStoreDownloads.DISPLAY_NAME, filename)
-            values.put(MediaStoreDownloads.MIME_TYPE, mime_type)
-            values.put(MediaStoreDownloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            values.put("_display_name", str(filename))
+            values.put("mime_type", str(mime_type))
+            values.put("relative_path", "Download")
 
             uri = resolver.insert(MediaStoreDownloads.EXTERNAL_CONTENT_URI, values)
             if not uri:
@@ -1203,12 +1201,15 @@ class VoiceStudioApp(App):
                 raise RuntimeError("Не удалось открыть поток записи")
 
             try:
-                with open(src_path, "rb") as f_in:
-                    while True:
-                        chunk = f_in.read(65536)
-                        if not chunk:
-                            break
-                        out_stream.write(bytearray(chunk))
+                try:
+                    Files.copy(File(src_path).toPath(), out_stream)
+                except Exception:
+                    with open(src_path, "rb") as f_in:
+                        while True:
+                            chunk = f_in.read(65536)
+                            if not chunk:
+                                break
+                            out_stream.write(chunk)
                 out_stream.flush()
             finally:
                 out_stream.close()
@@ -1227,7 +1228,8 @@ class VoiceStudioApp(App):
         if ok:
             self.set_status(f"Сохранено: {info}", progress=100)
         else:
-            self.set_status(f"Ошибка сохранения: {info}", progress=0)
+            clean_err = info.replace("JVM exception occurred: ", "")
+            self.set_status(f"Ошибка сохранения: {clean_err}", progress=0)
 
     def start_speech_recognition(self, *args):
         if platform != 'android':
