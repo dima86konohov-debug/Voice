@@ -15,12 +15,15 @@ source.dir = .
 # (list) Source files to include (let empty to include all the files)
 source.include_exts = py,png,jpg,kv,atlas
 
+# (list) List of directory to exclude (let empty to not exclude anything)
+source.exclude_dirs = tests, bin, venv, .git, .github, .buildozer
+
 # (str) Application versioning (method 1)
 version = 0.2.0
 
 # (list) Application requirements
 # comma separated e.g. requirements = sqlite3,kivy
-requirements = python3,kivy,pyjnius,certifi,idna,edge-tts
+requirements = python3,kivy,android,pyjnius,openssl,certifi,idna,aiohttp,multidict,yarl,frozenlist,edge-tts
 
 # (str) Presplash of the application
 #presplash.filename = %(source.dir)s/data/presplash.png

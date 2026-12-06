@@ -6,6 +6,13 @@ import shutil
 import threading
 import asyncio
 
+try:
+    import certifi
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+except ImportError:
+    pass
+
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.textinput import TextInput
@@ -20,11 +27,13 @@ from kivy.clock import Clock
 from kivy.core.audio import SoundLoader
 from kivy.utils import platform
 
+EDGE_IMPORT_ERR = ""
 try:
     import edge_tts
     HAS_EDGE = True
-except ImportError:
+except Exception as e:
     HAS_EDGE = False
+    EDGE_IMPORT_ERR = str(e)
 
 if platform == 'android':
     from jnius import autoclass, PythonJavaClass, java_method
@@ -39,7 +48,6 @@ if platform == 'android':
     File = autoclass('java.io.File')
     Environment = autoclass('android.os.Environment')
     ContentValues = autoclass('android.content.ContentValues')
-    MediaStoreDownloads = autoclass('android.provider.MediaStore$Downloads')
     BuildVersion = autoclass('android.os.Build$VERSION')
 
     class TTSListener(PythonJavaClass):
@@ -355,8 +363,7 @@ class VoiceStudioApp(App):
             try:
                 intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
                 intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.setType("*/*")
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, ["text/plain", "text/*"])
+                intent.setType("text/plain")
                 PythonActivity.mActivity.startActivityForResult(intent, self.REQ_CODE_OPEN_TXT)
             except Exception as e:
                 self.set_status(f"Ошибка открытия проводника: {e}")
@@ -412,7 +419,7 @@ class VoiceStudioApp(App):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _load_txt_from_android_uri(self, uri):
-        self.set_status("Чтение .txt с устройства...", progress=15)
+        Clock.schedule_once(lambda dt: self.set_status("Чтение .txt с устройства...", progress=15))
 
         def _worker():
             try:
@@ -537,7 +544,8 @@ class VoiceStudioApp(App):
 
     def load_edge_voices(self):
         if not HAS_EDGE:
-            Clock.schedule_once(lambda dt: self.set_status("Модуль edge-tts не найден"))
+            msg = f"edge-tts ошибка: {EDGE_IMPORT_ERR}" if EDGE_IMPORT_ERR else "Модуль edge-tts не найден"
+            Clock.schedule_once(lambda dt, m=msg: self.set_status(m))
             return
         try:
             loop = asyncio.new_event_loop()
@@ -571,8 +579,8 @@ class VoiceStudioApp(App):
                 self.apply_filters()
 
             Clock.schedule_once(_merge)
-        except Exception:
-            Clock.schedule_once(lambda dt: self.set_status("Нет сети: доступны офлайн-голоса"))
+        except Exception as e:
+            Clock.schedule_once(lambda dt, err=str(e): self.set_status(f"Нет сети ({err[:40]}): офлайн-голоса"))
 
     def apply_filters(self, *args):
         lang_filter = self.lang_spinner.text
@@ -799,7 +807,7 @@ class VoiceStudioApp(App):
             if not HAS_EDGE:
                 with self.job_lock:
                     self.is_running = False
-                self.set_status("Модуль edge-tts не установлен")
+                self.set_status(f"edge-tts не установлен: {EDGE_IMPORT_ERR}" if EDGE_IMPORT_ERR else "Модуль edge-tts не установлен")
                 return
             rate_str = format_edge_rate(speed)
             pitch_str = format_edge_pitch(pitch)
@@ -845,7 +853,7 @@ class VoiceStudioApp(App):
             if not HAS_EDGE:
                 with self.job_lock:
                     self.is_running = False
-                self.set_status("edge-tts не установлен")
+                self.set_status(f"edge-tts недоступен: {EDGE_IMPORT_ERR}" if EDGE_IMPORT_ERR else "edge-tts не установлен")
                 return
             rate_str = format_edge_rate(speed)
             pitch_str = format_edge_pitch(pitch)
@@ -922,6 +930,9 @@ class VoiceStudioApp(App):
                 if self.cancel_event.is_set():
                     raise RuntimeError("Сохранение отменено")
                 part_path = os.path.join(tdir, f"chunk_wav_{idx}.wav")
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+
                 pct = ((idx + 1) / (total + 1)) * 90
                 Clock.schedule_once(
                     lambda dt, i=idx, t=total, p=pct: self.set_status(
@@ -941,14 +952,23 @@ class VoiceStudioApp(App):
                 Clock.schedule_once(_trigger_synth)
 
                 ready = False
-                for _ in range(120):
+                prev_size = -1
+                stable_count = 0
+                for _ in range(180):
                     if self.cancel_event.is_set():
                         raise RuntimeError("Сохранение отменено")
-                    if os.path.exists(part_path) and os.path.getsize(part_path) > 100:
-                        time.sleep(0.35)
-                        ready = True
-                        break
-                    time.sleep(0.25)
+                    if os.path.exists(part_path):
+                        sz = os.path.getsize(part_path)
+                        if sz > 100 and sz == prev_size:
+                            stable_count += 1
+                            if stable_count >= 2:
+                                ready = True
+                                break
+                        else:
+                            stable_count = 0
+                        prev_size = sz
+                    time.sleep(0.4)
+
                 if not ready:
                     raise RuntimeError(f"Таймаут синтеза фрагмента {idx + 1}")
                 part_paths.append(part_path)
@@ -986,6 +1006,7 @@ class VoiceStudioApp(App):
         resolver = context.getContentResolver()
 
         if sdk_int >= 29:
+            MediaStoreDownloads = autoclass('android.provider.MediaStore$Downloads')
             values = ContentValues()
             values.put(MediaStoreDownloads.DISPLAY_NAME, filename)
             values.put(MediaStoreDownloads.MIME_TYPE, mime_type)
@@ -1052,9 +1073,9 @@ class VoiceStudioApp(App):
                 if uri is not None:
                     self._load_txt_from_android_uri(uri)
                 else:
-                    self.set_status("Файл не выбран")
+                    Clock.schedule_once(lambda dt: self.set_status("Файл не выбран"))
             else:
-                self.set_status("Выбор файла отменён")
+                Clock.schedule_once(lambda dt: self.set_status("Выбор файла отменён"))
             return
 
         if request_code == self.REQ_CODE_SPEECH:
@@ -1062,11 +1083,15 @@ class VoiceStudioApp(App):
                 matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 if matches and matches.size() > 0:
                     recognized = matches.get(0)
-                    current = self.text_input.text
-                    self.text_input.text = f"{current} {recognized}".strip() if current else recognized
-                    self.set_status("Текст распознан")
+
+                    def _apply_stt(dt, txt=recognized):
+                        current = self.text_input.text
+                        self.text_input.text = f"{current} {txt}".strip() if current else txt
+                        self.set_status("Текст распознан")
+
+                    Clock.schedule_once(_apply_stt)
             else:
-                self.set_status("Распознавание отменено")
+                Clock.schedule_once(lambda dt: self.set_status("Распознавание отменено"))
 
 
 if __name__ == '__main__':
