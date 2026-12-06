@@ -1,0 +1,125 @@
+name: Build Signed Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Decode permanent keystore from secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is empty!"
+            exit 1
+          fi
+          mkdir -p keystore
+          echo "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > keystore/release.keystore
+          ls -lh keystore/release.keystore
+
+      - name: Configure signing in buildozer.spec
+        env:
+          KS_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEYALIAS_PASSWORD }}
+        run: |
+          python3 - <<'EOF'
+          import os
+
+          with open("buildozer.spec", "r", encoding="utf-8") as f:
+              content = f.read()
+
+          replacements = {
+              "# android.keystore =": "android.keystore = keystore/release.keystore",
+              "# android.keyalias = voicestudio": f"android.keyalias = {os.environ['KS_ALIAS']}",
+              "# android.keystore_password =": f"android.keystore_password = {os.environ['KS_PASS']}",
+              "# android.keyalias_password =": f"android.keyalias_password = {os.environ['KEY_PASS']}",
+          }
+
+          for old, new in replacements.items():
+              if old in content:
+                  content = content.replace(old, new)
+              else:
+                  content += f"\n{new}\n"
+
+          with open("buildozer.spec", "w", encoding="utf-8") as f:
+              f.write(content)
+          print("buildozer.spec updated with signing settings.")
+          EOF
+
+      - name: Install system dependencies for Buildozer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+
+      - name: Cache Buildozer and Android SDK/NDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-cache-${{ runner.os }}-api34-ndk25b-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-cache-${{ runner.os }}-api34-ndk25b-
+
+      - name: Install Buildozer and Cython
+        run: |
+          pip install --upgrade pip wheel setuptools
+          pip install --upgrade buildozer cython==0.29.36
+
+      - name: Build release APK
+        run: |
+          buildozer android release
+
+      - name: Sign and align APK if needed
+        env:
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEYALIAS_PASSWORD }}
+        run: |
+          APK_PATH=$(find bin -maxdepth 1 -name "*-release*.apk" | head -n 1)
+          echo "Found APK: $APK_PATH"
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No release APK found in bin/"
+            ls -la bin || true
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR=$(find "${ANDROID_SDK_ROOT:-$HOME/.buildozer/android/platform/android-sdk}/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          echo "Build tools: $BUILD_TOOLS_DIR"
+
+          if [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            ALIGNED_APK="bin/voicestudio-signed-aligned.apk"
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_PATH" "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks keystore/release.keystore \
+              --ks-key-alias "$KS_ALIAS" \
+              --ks-pass "pass:$KS_PASS" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "bin/voicestudio-release-signed.apk" \
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "bin/voicestudio-release-signed.apk"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-studio-release-apk
+          path: bin/*.apk
+          retention-days: 14
