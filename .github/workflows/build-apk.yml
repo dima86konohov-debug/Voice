@@ -82,32 +82,18 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v3-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v4-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v3-
+            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v4-
 
       - name: Install Buildozer and Cython
         run: |
           pip install --upgrade pip wheel setuptools
           pip install --upgrade buildozer cython==0.29.36
 
-      - name: Pre-install SDK platform 34 and build-tools 34.0.0
-        run: |
-          buildozer android clean || true
-          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK_ROOT"
-          yes | buildozer android update || true
-          CMDLINE_BIN=$(find "$SDK_ROOT" -name "sdkmanager" -type f 2>/dev/null | head -n 1 || true)
-          if [ -n "$CMDLINE_BIN" ]; then
-            chmod +x "$CMDLINE_BIN"
-            yes | "$CMDLINE_BIN" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-            "$CMDLINE_BIN" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          fi
-          ls -la "$SDK_ROOT/build-tools" || true
-
       - name: Build release APK
         run: |
-          buildozer android release
+          yes | buildozer android release
 
       - name: Sign and align APK if needed
         env:
