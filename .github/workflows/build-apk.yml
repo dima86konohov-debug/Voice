@@ -86,9 +86,9 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v6-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v7-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v6-
+            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v7-
 
       - name: Install Buildozer and Cython
         run: |
@@ -111,9 +111,11 @@ jobs:
           fi
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           chmod +x "$SDKMANAGER"
+          mkdir -p "$SDK_ROOT/tools/bin"
+          ln -sf "$SDKMANAGER" "$SDK_ROOT/tools/bin/sdkmanager"
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          ls -la "$SDK_ROOT/build-tools/34.0.0/aidl"
+          ls -la "$SDK_ROOT/build-tools/34.0.0/aidl" "$SDK_ROOT/tools/bin/sdkmanager"
 
       - name: Build release APK
         run: |
