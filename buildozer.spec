@@ -23,7 +23,7 @@ version = 0.2.0
 
 # (list) Application requirements
 # comma separated e.g. requirements = sqlite3,kivy
-requirements = python3,kivy,android,pyjnius,openssl,certifi,idna,aiohttp,multidict,yarl,frozenlist,aiosignal,async-timeout,attrs,charset-normalizer==2.1.1,tabulate,typing-extensions,edge-tts
+requirements = python3,kivy,android,pyjnius,openssl,certifi,idna,aiohttp,multidict,yarl==1.9.4,frozenlist,aiosignal,async-timeout,attrs,charset-normalizer==2.1.1,tabulate,typing-extensions,edge-tts
 
 # (str) Presplash of the application
 #presplash.filename = %(source.dir)s/data/presplash.png
