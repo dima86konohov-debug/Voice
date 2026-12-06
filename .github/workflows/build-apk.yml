@@ -9,6 +9,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      PATH: /usr/lib/jvm/java-17-openjdk-amd64/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
     steps:
       - name: Checkout repository
@@ -75,6 +78,7 @@ jobs:
           sudo apt-get install -y \
             git zip unzip curl openjdk-17-jdk python3-pip autoconf libtool pkg-config \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+          java -version
 
       - name: Cache Buildozer and Android SDK/NDK
         uses: actions/cache@v4
@@ -82,9 +86,9 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v5-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v6-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v5-
+            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-java17-v6-
 
       - name: Install Buildozer and Cython
         run: |
