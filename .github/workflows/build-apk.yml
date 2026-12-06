@@ -45,6 +45,7 @@ jobs:
 
           replacements = {
               "# android.keystore =": "android.keystore = keystore/release.keystore",
+              "# android.keyalias = android_release": f"android.keyalias = {os.environ['KS_ALIAS']}",
               "# android.keyalias = voicestudio": f"android.keyalias = {os.environ['KS_ALIAS']}",
               "# android.keystore_password =": f"android.keystore_password = {os.environ['KS_PASS']}",
               "# android.keyalias_password =": f"android.keyalias_password = {os.environ['KEY_PASS']}",
@@ -53,8 +54,15 @@ jobs:
           for old, new in replacements.items():
               if old in content:
                   content = content.replace(old, new)
-              else:
-                  content += f"\n{new}\n"
+
+          if "android.keystore =" not in content:
+              content += f"\nandroid.keystore = keystore/release.keystore\n"
+          if "android.keyalias =" not in content:
+              content += f"android.keyalias = {os.environ['KS_ALIAS']}\n"
+          if "android.keystore_password =" not in content:
+              content += f"android.keystore_password = {os.environ['KS_PASS']}\n"
+          if "android.keyalias_password =" not in content:
+              content += f"android.keyalias_password = {os.environ['KEY_PASS']}\n"
 
           with open("buildozer.spec", "w", encoding="utf-8") as f:
               f.write(content)
@@ -74,14 +82,28 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-cache-${{ runner.os }}-api34-ndk25b-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v3-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-cache-${{ runner.os }}-api34-ndk25b-
+            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v3-
 
       - name: Install Buildozer and Cython
         run: |
           pip install --upgrade pip wheel setuptools
           pip install --upgrade buildozer cython==0.29.36
+
+      - name: Pre-install SDK platform 34 and build-tools 34.0.0
+        run: |
+          buildozer android clean || true
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK_ROOT"
+          yes | buildozer android update || true
+          CMDLINE_BIN=$(find "$SDK_ROOT" -name "sdkmanager" -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$CMDLINE_BIN" ]; then
+            chmod +x "$CMDLINE_BIN"
+            yes | "$CMDLINE_BIN" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$CMDLINE_BIN" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          ls -la "$SDK_ROOT/build-tools" || true
 
       - name: Build release APK
         run: |
@@ -101,7 +123,7 @@ jobs:
             exit 1
           fi
 
-          BUILD_TOOLS_DIR=$(find "${ANDROID_SDK_ROOT:-$HOME/.buildozer/android/platform/android-sdk}/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          BUILD_TOOLS_DIR=$(find "$HOME/.buildozer/android/platform/android-sdk/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
           echo "Build tools: $BUILD_TOOLS_DIR"
 
           if [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
