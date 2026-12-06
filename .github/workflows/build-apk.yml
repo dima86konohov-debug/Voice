@@ -73,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
+            git zip unzip curl openjdk-17-jdk python3-pip autoconf libtool pkg-config \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
 
       - name: Cache Buildozer and Android SDK/NDK
@@ -82,14 +82,34 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v4-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v5-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v4-
+            buildozer-cache-${{ runner.os }}-api34-bt34-ndk25b-v5-
 
       - name: Install Buildozer and Cython
         run: |
           pip install --upgrade pip wheel setuptools
           pip install --upgrade buildozer cython==0.29.36
+
+      - name: Install Android SDK command-line tools, platform 34 and build-tools 34.0.0
+        run: |
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdtools.zip
+            unzip -q /tmp/cmdtools.zip -d "$SDK_ROOT/cmdline-tools/tmp"
+            if [ -d "$SDK_ROOT/cmdline-tools/tmp/cmdline-tools" ]; then
+              mv "$SDK_ROOT/cmdline-tools/tmp/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            else
+              mv "$SDK_ROOT/cmdline-tools/tmp" "$SDK_ROOT/cmdline-tools/latest"
+            fi
+            rm -rf /tmp/cmdtools.zip "$SDK_ROOT/cmdline-tools/tmp"
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          chmod +x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          ls -la "$SDK_ROOT/build-tools/34.0.0/aidl"
 
       - name: Build release APK
         run: |
