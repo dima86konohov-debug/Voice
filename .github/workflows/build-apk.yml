@@ -36,9 +36,9 @@ jobs:
 
       - name: Configure signing in buildozer.spec
         env:
-          KS_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
-          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_PASS: ${{ secrets.ANDROID_KEYALIAS_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEYALIAS || secrets.KEY_ALIAS }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEYALIAS_PASSWORD || secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           python3 - <<'EOF'
           import os
@@ -49,9 +49,9 @@ jobs:
 
           settings = {
               "android.keystore": "keystore/release.keystore",
-              "android.keyalias": os.environ["KS_ALIAS"],
-              "android.keystore_password": os.environ["KS_PASS"],
-              "android.keyalias_password": os.environ["KEY_PASS"],
+              "android.keyalias": os.environ.get("KS_ALIAS", "").strip(),
+              "android.keystore_password": os.environ.get("KS_PASS", "").strip("\r\n"),
+              "android.keyalias_password": os.environ.get("KEY_PASS", "").strip("\r\n"),
           }
 
           for key, val in settings.items():
@@ -119,38 +119,104 @@ jobs:
 
       - name: Sign and align APK if needed
         env:
-          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KS_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEYALIAS_PASSWORD }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEYALIAS || secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEYALIAS_PASSWORD || secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          APK_PATH=$(find bin -maxdepth 1 -name "*-release*.apk" | head -n 1)
-          echo "Found APK: $APK_PATH"
-          if [ -z "$APK_PATH" ]; then
-            echo "ERROR: No release APK found in bin/"
-            ls -la bin || true
-            exit 1
-          fi
+          python3 - <<'EOF'
+          import os
+          import glob
+          import subprocess
+          import sys
 
-          BUILD_TOOLS_DIR=$(find "$HOME/.buildozer/android/platform/android-sdk/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-          echo "Build tools: $BUILD_TOOLS_DIR"
+          ks_pass = os.environ.get("KS_PASS", "").strip("\r\n")
+          ks_alias = os.environ.get("KS_ALIAS", "").strip()
+          key_pass = os.environ.get("KEY_PASS", "").strip("\r\n") or ks_pass
 
-          if [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
-            ALIGNED_APK="bin/voicestudio-aligned-tmp.apk"
-            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_PATH" "$ALIGNED_APK"
-            "$BUILD_TOOLS_DIR/apksigner" sign \
-              --ks keystore/release.keystore \
-              --ks-key-alias "$KS_ALIAS" \
-              --ks-pass "pass:$KS_PASS" \
-              --key-pass "pass:$KEY_PASS" \
-              --out "bin/voicestudio-release-signed.apk" \
-              "$ALIGNED_APK"
-            rm -f "$ALIGNED_APK"
-            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "bin/voicestudio-release-signed.apk"
-          fi
+          if not ks_pass:
+              sys.exit("ERROR: KS_PASS is empty!")
+
+          res = subprocess.run(
+              ["keytool", "-list", "-keystore", "keystore/release.keystore", "-storepass", ks_pass],
+              capture_output=True, text=True
+          )
+          if res.returncode != 0:
+              print(res.stdout)
+              print(res.stderr)
+              sys.exit("ERROR: Cannot open keystore with provided KS_PASS")
+
+          priv_aliases = []
+          all_types = []
+          for line in res.stdout.splitlines():
+              if "PrivateKeyEntry" in line:
+                  alias = line.split(",")[0].strip()
+                  priv_aliases.append(alias)
+                  all_types.append("PrivateKeyEntry")
+              elif "trustedCertEntry" in line:
+                  all_types.append("trustedCertEntry")
+              elif "SecretKeyEntry" in line:
+                  all_types.append("SecretKeyEntry")
+
+          print("Keystore entries:", len(all_types), all_types)
+
+          if not priv_aliases:
+              sys.exit("ERROR: Keystore has no PrivateKeyEntry (private key is missing in release.keystore)!")
+
+          if ks_alias not in priv_aliases:
+              print("Configured alias not found in PrivateKeyEntry; using the first PrivateKeyEntry from keystore.")
+              ks_alias = priv_aliases[0]
+
+          apks = sorted(glob.glob("bin/*-release*.apk"))
+          if not apks:
+              sys.exit("ERROR: No release APK found in bin/")
+          apk_path = apks[0]
+          print("Found APK:", apk_path)
+
+          bt_dirs = sorted(
+              glob.glob(os.path.expanduser("~/.buildozer/android/platform/android-sdk/build-tools/*")),
+              key=lambda p: [int(x) if x.isdigit() else x for x in os.path.basename(p).split(".")]
+          )
+          bt_dir = bt_dirs[-1]
+          print("Build tools:", bt_dir)
+
+          aligned_apk = "bin/voicestudio-aligned-tmp.apk"
+          signed_apk = "bin/voicestudio-release-signed.apk"
+
+          subprocess.run([f"{bt_dir}/zipalign", "-f", "-p", "4", apk_path, aligned_apk], check=True)
+          try:
+              subprocess.run([
+                  f"{bt_dir}/apksigner", "sign",
+                  "--ks", "keystore/release.keystore",
+                  "--ks-key-alias", ks_alias,
+                  "--ks-pass", f"pass:{ks_pass}",
+                  "--key-pass", f"pass:{key_pass}",
+                  "--out", signed_apk,
+                  aligned_apk
+              ], check=True)
+          except subprocess.CalledProcessError:
+              if key_pass != ks_pass:
+                  print("Retrying apksigner with key_pass == ks_pass...")
+                  subprocess.run([
+                      f"{bt_dir}/apksigner", "sign",
+                      "--ks", "keystore/release.keystore",
+                      "--ks-key-alias", ks_alias,
+                      "--ks-pass", f"pass:{ks_pass}",
+                      "--key-pass", f"pass:{ks_pass}",
+                      "--out", signed_apk,
+                      aligned_apk
+                  ], check=True)
+              else:
+                  raise
+          finally:
+              if os.path.exists(aligned_apk):
+                  os.remove(aligned_apk)
+
+          subprocess.run([f"{bt_dir}/apksigner", "verify", "--verbose", signed_apk], check=True)
+          EOF
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: voice-studio-release-apk
-          path: bin/*.apk
+          path: bin/voicestudio-release-signed.apk
           retention-days: 14
