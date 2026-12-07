@@ -1888,8 +1888,13 @@ class VoiceStudioApp(App):
             intent.setType(self.last_saved_mime or "audio/*")
             intent.putExtra(Intent.EXTRA_STREAM, cast('android.os.Parcelable', share_uri))
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            chooser = Intent.createChooser(intent, "Поделиться аудио")
-            PythonActivity.mActivity.startActivity(chooser)
+            try:
+                title_cs = cast('java.lang.CharSequence', JavaString("Поделиться аудио"))
+                chooser = Intent.createChooser(intent, title_cs)
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                PythonActivity.mActivity.startActivity(chooser)
+            except Exception:
+                PythonActivity.mActivity.startActivity(intent)
         except Exception as e:
             clean_err = str(e).replace("JVM exception occurred: ", "")
             self.set_status(f"Ошибка отправки: {clean_err}")
