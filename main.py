@@ -1,10 +1,15 @@
 import os
+import io
 import re
+import json
 import time
 import wave
 import shutil
+import zipfile
 import threading
 import asyncio
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 try:
     import certifi
@@ -14,6 +19,7 @@ except ImportError:
     pass
 
 from kivy.app import App
+from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
@@ -41,7 +47,7 @@ except Exception as e:
     EDGE_IMPORT_ERR = str(e)
 
 if platform == 'android':
-    from jnius import autoclass, PythonJavaClass, java_method
+    from jnius import autoclass, PythonJavaClass, java_method, cast
     from android import activity
     from android.permissions import request_permissions, Permission
 
@@ -51,6 +57,7 @@ if platform == 'android':
     Intent = autoclass('android.content.Intent')
     RecognizerIntent = autoclass('android.speech.RecognizerIntent')
     File = autoclass('java.io.File')
+    Uri = autoclass('android.net.Uri')
     Environment = autoclass('android.os.Environment')
     ContentValues = autoclass('android.content.ContentValues')
     BuildVersion = autoclass('android.os.Build$VERSION')
@@ -70,11 +77,46 @@ if platform == 'android':
             self.callback(status)
 
 
+class _SimpleHTMLTextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip_depth = 0
+        self._block_tags = {
+            "p", "div", "br", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "blockquote"
+        }
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ("script", "style", "head", "title"):
+            self._skip_depth += 1
+        elif t in self._block_tags:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("script", "style", "head", "title") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t in self._block_tags:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if self._skip_depth == 0 and data:
+            self.parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self.parts)
+        raw = re.sub(r'[ \t\r\f\v]+', ' ', raw)
+        raw = re.sub(r' *\n *', '\n', raw)
+        raw = re.sub(r'\n{3,}', '\n\n', raw)
+        return raw.strip()
+
+
 class VoiceSpinnerOption(SpinnerOption):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.height = dp(46)
-        self.font_size = sp(14)
+        self.font_size = sp(13.5)
         self.background_normal = ''
         self.background_down = ''
         self.background_color = (0.16, 0.20, 0.27, 1)
@@ -90,7 +132,7 @@ class VoiceSpinnerOption(SpinnerOption):
         instance.text_size = (max(1, value[0] - dp(24)), value[1])
 
 
-def make_flat_button(text: str, bg_color: tuple, size_hint_x: float = 1.0) -> Button:
+def make_flat_button(text: str, bg_color: tuple, size_hint_x: float = 1.0, font_sp: float = 14) -> Button:
     return Button(
         text=text,
         size_hint_x=size_hint_x,
@@ -98,12 +140,12 @@ def make_flat_button(text: str, bg_color: tuple, size_hint_x: float = 1.0) -> Bu
         background_down='',
         background_color=bg_color,
         color=(1, 1, 1, 1),
-        font_size=sp(14),
+        font_size=sp(font_sp),
         bold=True,
     )
 
 
-def make_spinner(text: str, values=(), size_hint_x: float = 1.0) -> Spinner:
+def make_spinner(text: str, values=(), size_hint_x: float = 1.0, font_sp: float = 13.5) -> Spinner:
     spn = Spinner(
         text=text,
         values=values,
@@ -112,12 +154,12 @@ def make_spinner(text: str, values=(), size_hint_x: float = 1.0) -> Spinner:
         background_down='',
         background_color=(0.18, 0.22, 0.30, 1),
         color=(0.95, 0.97, 1, 1),
-        font_size=sp(14),
+        font_size=sp(font_sp),
         option_cls=VoiceSpinnerOption,
         shorten=True,
         shorten_from='right',
     )
-    spn.bind(size=lambda inst, val: setattr(inst, 'text_size', (max(1, val[0] - dp(24)), val[1])))
+    spn.bind(size=lambda inst, val: setattr(inst, 'text_size', (max(1, val[0] - dp(16)), val[1])))
     spn.halign = 'center'
     spn.valign = 'middle'
     return spn
@@ -147,6 +189,143 @@ def decode_text_bytes(raw: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+def clean_text_for_tts(text: str) -> str:
+    """Убирает ссылки, HTML-теги, @упоминания, спецсимволы разметки и лишние пробелы."""
+    text = re.sub(r'https?://\S+|www\.\S+', '', text)
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = re.sub(r'@[A-Za-z0-9_]+', '', text)
+    text = re.sub(r'[#*`~_]+', '', text)
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r' *\n *', '\n', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
+def _parse_fb2_bytes(raw: bytes) -> str:
+    m = re.search(br'encoding=["\']([^"\']+)["\']', raw[:250], flags=re.IGNORECASE)
+    if m:
+        enc = m.group(1).decode("ascii", errors="ignore")
+        try:
+            xml_str = raw.decode(enc)
+        except Exception:
+            xml_str = decode_text_bytes(raw)
+    else:
+        xml_str = decode_text_bytes(raw)
+
+    try:
+        root = ET.fromstring(xml_str)
+        blocks: list[str] = []
+        for body in root.iter():
+            if body.tag.split('}')[-1] == 'body':
+                for elem in body.iter():
+                    tag = elem.tag.split('}')[-1]
+                    if tag in ('p', 'v', 'subtitle'):
+                        txt = "".join(elem.itertext()).strip()
+                        if txt:
+                            blocks.append(txt)
+                    elif tag == 'empty-line':
+                        blocks.append("")
+                if blocks:
+                    break
+        if blocks:
+            res = "\n\n".join(b for b in blocks if b)
+            return res.strip()
+    except Exception:
+        pass
+
+    # Резервный разбор, если XML повреждён
+    no_bin = re.sub(r'<binary\b[^>]*>.*?</binary>', '', xml_str, flags=re.DOTALL | re.IGNORECASE)
+    extractor = _SimpleHTMLTextExtractor()
+    extractor.feed(no_bin)
+    return extractor.get_text()
+
+
+def _parse_epub_bytes(raw: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
+        names = zf.namelist()
+        name_map = {n.lower(): n for n in names}
+        ordered_paths: list[str] = []
+
+        if 'meta-inf/container.xml' in name_map:
+            try:
+                cont_xml = zf.read(name_map['meta-inf/container.xml'])
+                cont_root = ET.fromstring(cont_xml)
+                opf_path = ""
+                for el in cont_root.iter():
+                    if el.tag.split('}')[-1] == 'rootfile':
+                        opf_path = el.attrib.get('full-path', '')
+                        if opf_path:
+                            break
+                if opf_path and opf_path in names:
+                    opf_dir = os.path.dirname(opf_path)
+                    opf_root = ET.fromstring(zf.read(opf_path))
+                    manifest = {}
+                    spine_ids = []
+                    for el in opf_root.iter():
+                        t = el.tag.split('}')[-1]
+                        if t == 'item':
+                            iid = el.attrib.get('id', '')
+                            href = el.attrib.get('href', '')
+                            if iid and href:
+                                full = f"{opf_dir}/{href}".lstrip('/') if opf_dir else href
+                                manifest[iid] = full
+                        elif t == 'itemref':
+                            idref = el.attrib.get('idref', '')
+                            if idref:
+                                spine_ids.append(idref)
+                    for sid in spine_ids:
+                        p = manifest.get(sid)
+                        if p and p in names:
+                            ordered_paths.append(p)
+            except Exception:
+                ordered_paths = []
+
+        if not ordered_paths:
+            ordered_paths = sorted(
+                n for n in names if n.lower().endswith(('.xhtml', '.html', '.htm'))
+            )
+
+        texts: list[str] = []
+        for p in ordered_paths:
+            try:
+                html_str = decode_text_bytes(zf.read(p))
+                ext = _SimpleHTMLTextExtractor()
+                ext.feed(html_str)
+                part = ext.get_text()
+                if part:
+                    texts.append(part)
+            except Exception:
+                continue
+        return "\n\n".join(texts).strip()
+
+
+def parse_book_bytes(raw: bytes, source_name: str) -> str:
+    lower = source_name.lower()
+    if raw[:4] == b'PK\x03\x04' or lower.endswith('.epub'):
+        text = _parse_epub_bytes(raw)
+        if text:
+            return text
+    if lower.endswith('.fb2') or b'<FictionBook' in raw[:4096] or b'<fictionbook' in raw[:4096].lower():
+        text = _parse_fb2_bytes(raw)
+        if text:
+            return text
+    return decode_text_bytes(raw)
+
+
+def estimate_duration_str(char_count: int, speed: float) -> str:
+    if char_count <= 0:
+        return ""
+    secs = int(round(char_count / (15.0 * max(0.5, speed))))
+    if secs < 60:
+        return f"(~{max(1, secs)} с)"
+    mins = secs // 60
+    if mins < 60:
+        return f"(~{mins} мин)"
+    hrs = mins // 60
+    rem_m = mins % 60
+    return f"(~{hrs}ч {rem_m}м)"
 
 
 def split_text_for_tts(text: str, max_chars: int = 2000) -> list[str]:
@@ -244,6 +423,11 @@ class VoiceStudioApp(App):
     def build(self):
         self.all_voices = []
         self.filtered_voices = []
+        self.favorite_ids: set[str] = set()
+        self.saved_voice_id = ""
+        self._restored_voice = False
+        self._loading_config = True
+
         self.tts = None
         self.tts_ready = False
         self.current_sound = None
@@ -251,24 +435,35 @@ class VoiceStudioApp(App):
         self.cancel_event = threading.Event()
         self.job_lock = threading.Lock()
         self.is_running = False
+        self.is_paused = False
+        self.sleep_event = None
+
+        self.last_saved_android_uri = None
+        self.last_saved_local_path = None
+        self.last_saved_mime = "audio/mpeg"
+
         self.REQ_CODE_SPEECH = 1001
-        self.REQ_CODE_OPEN_TXT = 1002
+        self.REQ_CODE_OPEN_BOOK = 1002
+
+        cfg = self._load_config()
+        self.favorite_ids = set(cfg.get("favorites", []))
+        self.saved_voice_id = cfg.get("voice_id", "")
 
         root = BoxLayout(
             orientation='vertical',
-            padding=[dp(14), dp(14), dp(14), dp(18)],
-            spacing=dp(8),
+            padding=[dp(12), dp(12), dp(12), dp(16)],
+            spacing=dp(6),
         )
 
-        # Верхняя строка статуса и счётчика символов
-        top_info = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
+        # Статус и счётчик символов/времени
+        top_info = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.status_lbl = Label(
             text="Загрузка голосов...",
             halign='left',
             valign='middle',
             font_size=sp(12),
             color=(0.78, 0.84, 0.93, 1),
-            size_hint_x=0.76,
+            size_hint_x=0.66,
         )
         self.status_lbl.bind(size=self._sync_label_text_size)
 
@@ -278,7 +473,7 @@ class VoiceStudioApp(App):
             valign='middle',
             font_size=sp(12),
             color=(0.62, 0.69, 0.78, 1),
-            size_hint_x=0.24,
+            size_hint_x=0.34,
         )
         self.chars_lbl.bind(size=self._sync_label_text_size)
 
@@ -286,15 +481,39 @@ class VoiceStudioApp(App):
         top_info.add_widget(self.chars_lbl)
         root.add_widget(top_info)
 
-        self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(6))
+        self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(5))
         root.add_widget(self.progress_bar)
+
+        # Панель инструментов над текстом
+        text_tools = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(5))
+        paste_btn = make_flat_button("Вставить", (0.20, 0.25, 0.34, 1), 0.21, font_sp=12)
+        paste_btn.bind(on_press=self.paste_text)
+
+        copy_btn = make_flat_button("Копир.", (0.20, 0.25, 0.34, 1), 0.19, font_sp=12)
+        copy_btn.bind(on_press=self.copy_text)
+
+        clear_btn = make_flat_button("Очист.", (0.26, 0.23, 0.30, 1), 0.19, font_sp=12)
+        clear_btn.bind(on_press=self.clear_text)
+
+        clean_btn = make_flat_button("Чистка", (0.20, 0.30, 0.36, 1), 0.20, font_sp=12)
+        clean_btn.bind(on_press=self.clean_text)
+
+        save_txt_btn = make_flat_button("В .TXT", (0.22, 0.33, 0.28, 1), 0.21, font_sp=12)
+        save_txt_btn.bind(on_press=self.save_text_to_downloads)
+
+        text_tools.add_widget(paste_btn)
+        text_tools.add_widget(copy_btn)
+        text_tools.add_widget(clear_btn)
+        text_tools.add_widget(clean_btn)
+        text_tools.add_widget(save_txt_btn)
+        root.add_widget(text_tools)
 
         # Поле текста
         self.text_input = TextInput(
-            hint_text="Введите текст, загрузите .TXT или нажмите 'Диктовка'...",
+            hint_text="Введите текст, вставьте или откройте .TXT / .FB2 / .EPUB...",
             size_hint_y=1,
-            font_size=sp(16),
-            padding=[dp(12), dp(12)],
+            font_size=sp(15.5),
+            padding=[dp(11), dp(11)],
             background_normal='',
             background_active='',
             background_color=(0.14, 0.17, 0.23, 1),
@@ -305,34 +524,45 @@ class VoiceStudioApp(App):
         self.text_input.bind(text=self.on_text_change)
         root.add_widget(self.text_input)
 
-        # Фильтры языка и пола
-        filter_box = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        # Фильтры языка, пола и таймер сна
+        filter_box = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.lang_spinner = make_spinner(
-            text="Язык: Все",
+            text=cfg.get("lang", "Язык: Все"),
             values=["Язык: Все", "Русский (ru)", "English (en)", "Другие"],
-            size_hint_x=0.52,
+            size_hint_x=0.38,
+            font_sp=13,
         )
-        self.lang_spinner.bind(text=self.apply_filters)
+        self.lang_spinner.bind(text=self.on_filter_or_setting_change)
 
         self.gender_spinner = make_spinner(
-            text="Пол: Все",
+            text=cfg.get("gender", "Пол: Все"),
             values=["Пол: Все", "Женский", "Мужской"],
-            size_hint_x=0.48,
+            size_hint_x=0.32,
+            font_sp=13,
         )
-        self.gender_spinner.bind(text=self.apply_filters)
+        self.gender_spinner.bind(text=self.on_filter_or_setting_change)
+
+        self.timer_spinner = make_spinner(
+            text="Таймер: Выкл",
+            values=["Таймер: Выкл", "15 мин", "30 мин", "60 мин"],
+            size_hint_x=0.30,
+            font_sp=13,
+        )
+        self.timer_spinner.bind(text=self.on_sleep_timer_change)
 
         filter_box.add_widget(self.lang_spinner)
         filter_box.add_widget(self.gender_spinner)
+        filter_box.add_widget(self.timer_spinner)
         root.add_widget(filter_box)
 
         # Поиск голоса
         self.search_input = TextInput(
-            hint_text="Поиск голоса (Svetlana, Dmitry, ru-RU, local)...",
+            hint_text="Поиск голоса (Svetlana, Dmitry, Aleksandr, local)...",
             multiline=False,
             size_hint_y=None,
-            height=dp(44),
+            height=dp(40),
             font_size=sp(14),
-            padding=[dp(12), dp(11)],
+            padding=[dp(11), dp(9)],
             background_normal='',
             background_active='',
             background_color=(0.14, 0.17, 0.23, 1),
@@ -343,19 +573,31 @@ class VoiceStudioApp(App):
         self.search_input.bind(text=self.apply_filters)
         root.add_widget(self.search_input)
 
-        # Выбор голоса
+        # Выбор голоса + Избранное + Тест
+        voice_box = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
         self.voice_spinner = make_spinner(
             text="Загрузка списка голосов...",
-            size_hint_x=1.0,
+            size_hint_x=0.68,
+            font_sp=13.5,
         )
-        self.voice_spinner.size_hint_y = None
-        self.voice_spinner.height = dp(48)
-        root.add_widget(self.voice_spinner)
+        self.voice_spinner.bind(text=self.on_voice_selected)
+
+        self.fav_btn = make_flat_button("*", (0.28, 0.30, 0.38, 1), size_hint_x=0.13, font_sp=16)
+        self.fav_btn.bind(on_press=self.toggle_favorite_voice)
+
+        test_btn = make_flat_button("Тест", (0.22, 0.42, 0.62, 1), size_hint_x=0.19, font_sp=13)
+        test_btn.bind(on_press=self.test_selected_voice)
+
+        voice_box.add_widget(self.voice_spinner)
+        voice_box.add_widget(self.fav_btn)
+        voice_box.add_widget(test_btn)
+        root.add_widget(voice_box)
 
         # Скорость
-        rate_box = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
+        rate_val = float(cfg.get("rate", 1.0))
+        rate_box = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
         self.rate_lbl = Label(
-            text="Скорость: 1.0x",
+            text=f"Скорость: {rate_val:.1f}x",
             size_hint_x=0.38,
             font_size=sp(13),
             halign='left',
@@ -363,16 +605,17 @@ class VoiceStudioApp(App):
             color=(0.86, 0.90, 0.96, 1),
         )
         self.rate_lbl.bind(size=self._sync_label_text_size)
-        self.rate_slider = Slider(min=0.5, max=2.0, value=1.0, step=0.1, size_hint_x=0.62)
+        self.rate_slider = Slider(min=0.5, max=2.0, value=rate_val, step=0.1, size_hint_x=0.62)
         self.rate_slider.bind(value=self.on_rate_change)
         rate_box.add_widget(self.rate_lbl)
         rate_box.add_widget(self.rate_slider)
         root.add_widget(rate_box)
 
         # Тембр
-        pitch_box = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
+        pitch_val = float(cfg.get("pitch", 1.0))
+        pitch_box = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
         self.pitch_lbl = Label(
-            text="Тембр: 1.00",
+            text=f"Тембр: {pitch_val:.2f}",
             size_hint_x=0.38,
             font_size=sp(13),
             halign='left',
@@ -380,39 +623,45 @@ class VoiceStudioApp(App):
             color=(0.86, 0.90, 0.96, 1),
         )
         self.pitch_lbl.bind(size=self._sync_label_text_size)
-        self.pitch_slider = Slider(min=0.5, max=1.5, value=1.0, step=0.05, size_hint_x=0.62)
+        self.pitch_slider = Slider(min=0.5, max=1.5, value=pitch_val, step=0.05, size_hint_x=0.62)
         self.pitch_slider.bind(value=self.on_pitch_change)
         pitch_box.add_widget(self.pitch_lbl)
         pitch_box.add_widget(self.pitch_slider)
         root.add_widget(pitch_box)
 
-        # Кнопки ряд 1
-        btn_row1 = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
-        speak_btn = make_flat_button("Озвучить", (0.14, 0.62, 0.34, 1), size_hint_x=0.38)
-        speak_btn.bind(on_press=self.speak_text)
+        # Основные кнопки: ряд 1
+        btn_row1 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        self.speak_btn = make_flat_button("Озвучить", (0.14, 0.62, 0.34, 1), size_hint_x=0.38)
+        self.speak_btn.bind(on_press=self.speak_or_pause)
 
-        stt_btn = make_flat_button("Диктовка", (0.18, 0.46, 0.84, 1), size_hint_x=0.32)
+        stt_btn = make_flat_button("Диктовка", (0.18, 0.46, 0.84, 1), size_hint_x=0.31)
         stt_btn.bind(on_press=self.start_speech_recognition)
 
-        open_txt_btn = make_flat_button("Файл .TXT", (0.42, 0.32, 0.78, 1), size_hint_x=0.30)
-        open_txt_btn.bind(on_press=self.open_txt_file)
+        open_book_btn = make_flat_button("Книга/TXT", (0.42, 0.32, 0.78, 1), size_hint_x=0.31)
+        open_book_btn.bind(on_press=self.open_book_file)
 
-        btn_row1.add_widget(speak_btn)
+        btn_row1.add_widget(self.speak_btn)
         btn_row1.add_widget(stt_btn)
-        btn_row1.add_widget(open_txt_btn)
+        btn_row1.add_widget(open_book_btn)
         root.add_widget(btn_row1)
 
-        # Кнопки ряд 2
-        btn_row2 = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
-        save_btn = make_flat_button("Сохранить в Загрузки", (0.80, 0.46, 0.10, 1), size_hint_x=0.66)
+        # Основные кнопки: ряд 2
+        btn_row2 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        save_btn = make_flat_button("Сохранить", (0.80, 0.46, 0.10, 1), size_hint_x=0.40)
         save_btn.bind(on_press=self.save_audio_file)
 
-        stop_btn = make_flat_button("Стоп", (0.76, 0.22, 0.24, 1), size_hint_x=0.34)
+        share_btn = make_flat_button("Поделиться", (0.15, 0.52, 0.58, 1), size_hint_x=0.34)
+        share_btn.bind(on_press=self.share_last_audio)
+
+        stop_btn = make_flat_button("Стоп", (0.76, 0.22, 0.24, 1), size_hint_x=0.26)
         stop_btn.bind(on_press=self.stop_audio)
 
         btn_row2.add_widget(save_btn)
+        btn_row2.add_widget(share_btn)
         btn_row2.add_widget(stop_btn)
         root.add_widget(btn_row2)
+
+        self._loading_config = False
 
         if HAS_EDGE:
             self._add_default_online_voices()
@@ -430,41 +679,236 @@ class VoiceStudioApp(App):
         threading.Thread(target=self.load_edge_voices, daemon=True).start()
         return root
 
+    def _config_path(self) -> str:
+        base = self.user_data_dir
+        os.makedirs(base, exist_ok=True)
+        return os.path.join(base, "pro_config.json")
+
+    def _load_config(self) -> dict:
+        try:
+            path = self._config_path()
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
+
+    def _save_config(self):
+        if self._loading_config:
+            return
+        try:
+            voice = self.get_selected_voice()
+            vid = voice["id"] if voice else self.saved_voice_id
+            data = {
+                "voice_id": vid,
+                "lang": self.lang_spinner.text,
+                "gender": self.gender_spinner.text,
+                "rate": round(float(self.rate_slider.value), 2),
+                "pitch": round(float(self.pitch_slider.value), 2),
+                "favorites": sorted(self.favorite_ids),
+            }
+            with open(self._config_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
     def _sync_label_text_size(self, instance, value):
         instance.text_size = value
 
+    def _update_chars_label(self):
+        txt = self.text_input.text
+        n = len(txt)
+        est = estimate_duration_str(n, float(self.rate_slider.value))
+        num_str = f"{n:,}".replace(",", " ")
+        self.chars_lbl.text = f"{num_str} симв. {est}".strip()
+
     def on_text_change(self, instance, value):
-        self.chars_lbl.text = f"{len(value):,} симв.".replace(",", " ")
+        self._update_chars_label()
 
     def set_status(self, msg: str, progress: float | None = None):
         self.status_lbl.text = msg
         if progress is not None:
             self.progress_bar.value = max(0, min(100, progress))
 
+    def _set_play_btn_mode(self, mode: str):
+        def _apply(dt):
+            if mode == "pause":
+                self.speak_btn.text = "Пауза"
+                self.speak_btn.background_color = (0.14, 0.52, 0.58, 1)
+            elif mode == "resume":
+                self.speak_btn.text = "Продолжить"
+                self.speak_btn.background_color = (0.76, 0.52, 0.12, 1)
+            else:
+                self.speak_btn.text = "Озвучить"
+                self.speak_btn.background_color = (0.14, 0.62, 0.34, 1)
+        Clock.schedule_once(_apply)
+
     def on_rate_change(self, instance, val):
         self.rate_lbl.text = f"Скорость: {val:.1f}x"
+        self._update_chars_label()
+        self._save_config()
 
     def on_pitch_change(self, instance, val):
         self.pitch_lbl.text = f"Тембр: {val:.2f}"
+        self._save_config()
 
-    def open_txt_file(self, *args):
+    def on_filter_or_setting_change(self, *args):
+        self.apply_filters()
+        self._save_config()
+
+    def on_sleep_timer_change(self, instance, val):
+        if self.sleep_event is not None:
+            Clock.unschedule(self.sleep_event)
+            self.sleep_event = None
+        if val == "Таймер: Выкл":
+            if not self.is_running:
+                self.set_status("Таймер сна отключён")
+            return
+        mins = int(val.split()[0])
+        self.sleep_event = Clock.schedule_once(self._on_sleep_timer_fire, mins * 60)
+        self.set_status(f"Таймер сна установлен на {mins} мин")
+
+    def _on_sleep_timer_fire(self, dt):
+        self.sleep_event = None
+        self.timer_spinner.text = "Таймер: Выкл"
+        self.stop_audio()
+        self.set_status("Таймер сна: озвучка остановлена", progress=0)
+
+    def paste_text(self, *args):
+        try:
+            clip = Clipboard.paste() or ""
+            if clip:
+                self.text_input.text = clip
+                self.set_status(f"Вставлено из буфера ({len(clip)} симв.)")
+            else:
+                self.set_status("Буфер обмена пуст")
+        except Exception as e:
+            self.set_status(f"Ошибка буфера: {e}")
+
+    def copy_text(self, *args):
+        txt = self.text_input.text
+        if not txt:
+            self.set_status("Нечего копировать")
+            return
+        try:
+            Clipboard.copy(txt)
+            self.set_status("Текст скопирован в буфер")
+        except Exception as e:
+            self.set_status(f"Ошибка копирования: {e}")
+
+    def clear_text(self, *args):
+        self.text_input.text = ""
+        self.set_status("Поле очищено", progress=0)
+
+    def clean_text(self, *args):
+        txt = self.text_input.text
+        if not txt.strip():
+            self.set_status("Нет текста для чистки")
+            return
+        cleaned = clean_text_for_tts(txt)
+        diff = len(txt) - len(cleaned)
+        self.text_input.text = cleaned
+        self.set_status(f"Текст очищен (убрано {max(0, diff)} симв.)")
+
+    def save_text_to_downloads(self, *args):
+        txt = self.text_input.text.strip()
+        if not txt:
+            self.set_status("Введите текст перед сохранением .TXT")
+            return
+        filename = make_safe_filename(txt, "txt")
+        self.set_status("Сохранение .TXT...", progress=40)
+
+        def _worker():
+            tdir = self._temp_dir()
+            tmp_path = os.path.join(tdir, f"tmp_{filename}")
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(txt)
+                saved_info, _ = self._export_to_downloads(tmp_path, filename, "text/plain", remember_audio=False)
+                Clock.schedule_once(lambda dt, info=saved_info: self.set_status(f"Текст сохранён: {info}", progress=100))
+            except Exception as e:
+                Clock.schedule_once(lambda dt, err=str(e): self.set_status(f"Ошибка .TXT: {err}", progress=0))
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _update_fav_btn_ui(self):
+        v = self.get_selected_voice()
+        if v and v["id"] in self.favorite_ids:
+            self.fav_btn.background_color = (0.85, 0.62, 0.12, 1)
+            self.fav_btn.text = "*+"
+        else:
+            self.fav_btn.background_color = (0.28, 0.30, 0.38, 1)
+            self.fav_btn.text = "*"
+
+    def _refresh_voice_labels(self):
+        for v in self.all_voices:
+            base = v.get("base_label", v["label"])
+            v["base_label"] = base
+            if v["id"] in self.favorite_ids:
+                v["label"] = f"[Избр] {base}"
+            else:
+                v["label"] = base
+
+    def toggle_favorite_voice(self, *args):
+        v = self.get_selected_voice()
+        if not v:
+            return
+        vid = v["id"]
+        if vid in self.favorite_ids:
+            self.favorite_ids.remove(vid)
+            msg = "Убрано из избранного"
+        else:
+            self.favorite_ids.add(vid)
+            msg = "Добавлено в избранное"
+        self.saved_voice_id = vid
+        self._refresh_voice_labels()
+        self._sort_voices()
+        self.apply_filters()
+        self._select_voice_by_id(vid)
+        self._update_fav_btn_ui()
+        self._save_config()
+        self.set_status(msg)
+
+    def on_voice_selected(self, instance, val):
+        v = self.get_selected_voice()
+        if v:
+            self.saved_voice_id = v["id"]
+            self._update_fav_btn_ui()
+            self._save_config()
+
+    def _select_voice_by_id(self, vid: str) -> bool:
+        for v in self.filtered_voices:
+            if v["id"] == vid:
+                self.voice_spinner.text = v["label"]
+                self._update_fav_btn_ui()
+                return True
+        return False
+
+    def open_book_file(self, *args):
         if platform == 'android':
             try:
                 intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
                 intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.setType("text/plain")
-                PythonActivity.mActivity.startActivityForResult(intent, self.REQ_CODE_OPEN_TXT)
+                intent.setType("*/*")
+                PythonActivity.mActivity.startActivityForResult(intent, self.REQ_CODE_OPEN_BOOK)
             except Exception as e:
                 self.set_status(f"Ошибка открытия проводника: {e}")
         else:
-            self._open_desktop_txt_dialog()
+            self._open_desktop_book_dialog()
 
-    def _open_desktop_txt_dialog(self):
+    def _open_desktop_book_dialog(self):
         start_path = "/sdcard" if os.path.exists("/sdcard") else os.path.expanduser("~")
         box = BoxLayout(orientation='vertical', spacing=dp(8), padding=dp(8))
         chooser = FileChooserListView(
             path=start_path,
-            filters=["*.txt", "*.TXT"],
+            filters=["*.txt", "*.TXT", "*.fb2", "*.FB2", "*.epub", "*.EPUB"],
             multiselect=False
         )
         box.add_widget(chooser)
@@ -476,27 +920,27 @@ class VoiceStudioApp(App):
         btn_bar.add_widget(select_btn)
         box.add_widget(btn_bar)
 
-        popup = Popup(title="Выберите .txt файл", content=box, size_hint=(0.92, 0.85))
+        popup = Popup(title="Выберите .TXT / .FB2 / .EPUB", content=box, size_hint=(0.92, 0.85))
         cancel_btn.bind(on_press=popup.dismiss)
 
         def _on_select(*_):
             if chooser.selection:
                 selected_path = chooser.selection[0]
                 popup.dismiss()
-                self._load_txt_from_local_path(selected_path)
+                self._load_book_from_local_path(selected_path)
 
         select_btn.bind(on_press=_on_select)
         popup.open()
 
-    def _load_txt_from_local_path(self, file_path: str):
-        self.set_status("Чтение .txt файла...", progress=15)
+    def _load_book_from_local_path(self, file_path: str):
+        self.set_status("Чтение файла...", progress=15)
 
         def _worker():
             try:
                 with open(file_path, "rb") as f:
                     raw = f.read()
-                content = decode_text_bytes(raw)
                 name = os.path.basename(file_path)
+                content = parse_book_bytes(raw, name)
                 Clock.schedule_once(
                     lambda dt, txt=content, fname=name: self._apply_loaded_text(txt, fname)
                 )
@@ -507,12 +951,28 @@ class VoiceStudioApp(App):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _load_txt_from_android_uri(self, uri):
-        Clock.schedule_once(lambda dt: self.set_status("Чтение .txt с устройства...", progress=15))
+    def _query_android_filename(self, resolver, uri) -> str:
+        try:
+            cursor = resolver.query(uri, ["_display_name"], None, None, None)
+            if cursor:
+                try:
+                    if cursor.moveToFirst():
+                        name = cursor.getString(0)
+                        if name:
+                            return str(name)
+                finally:
+                    cursor.close()
+        except Exception:
+            pass
+        return uri.toString() if uri else "document.txt"
+
+    def _load_book_from_android_uri(self, uri):
+        Clock.schedule_once(lambda dt: self.set_status("Чтение книги/файла...", progress=15))
 
         def _worker():
             try:
                 resolver = PythonActivity.mActivity.getContentResolver()
+                disp_name = self._query_android_filename(resolver, uri)
                 in_stream = resolver.openInputStream(uri)
                 if not in_stream:
                     raise RuntimeError("Не удалось открыть поток файла")
@@ -528,21 +988,20 @@ class VoiceStudioApp(App):
                     in_stream.close()
 
                 raw = b"".join(chunks)
-                content = decode_text_bytes(raw)
-                uri_str = uri.toString() if uri else "document.txt"
+                content = parse_book_bytes(raw, disp_name)
                 Clock.schedule_once(
-                    lambda dt, txt=content, fname=uri_str: self._apply_loaded_text(txt, fname)
+                    lambda dt, txt=content, fname=disp_name: self._apply_loaded_text(txt, fname)
                 )
             except Exception as e:
                 Clock.schedule_once(
-                    lambda dt, err=str(e): self.set_status(f"Ошибка чтения .txt: {err}", progress=0)
+                    lambda dt, err=str(e): self.set_status(f"Ошибка чтения файла: {err}", progress=0)
                 )
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_loaded_text(self, content: str, source_name: str):
         self.text_input.text = content
-        short_name = source_name.split("/")[-1][:32]
+        short_name = source_name.split("/")[-1][:28]
         self.set_status(f"Загружен: {short_name} ({len(content):,} симв.)".replace(",", " "), progress=100)
 
     def _add_default_online_voices(self):
@@ -553,8 +1012,10 @@ class VoiceStudioApp(App):
             ("en", "Мужской", "en-US-GuyNeural", "Guy"),
         ]
         for lang, gender, voice_id, name in defaults:
+            base = f"[Онлайн] {lang.upper()} | {name} ({gender[0]})"
             self.all_voices.append({
-                "label": f"[Онлайн] {lang.upper()} | {name} ({gender[0]})",
+                "label": base,
+                "base_label": base,
                 "type": "online",
                 "id": voice_id,
                 "lang": lang,
@@ -562,6 +1023,8 @@ class VoiceStudioApp(App):
                 "priority": 0 if lang == "ru" else 1,
                 "obj": None,
             })
+        self._refresh_voice_labels()
+        self._sort_voices()
         self.apply_filters()
 
     def init_android_tts(self):
@@ -597,12 +1060,12 @@ class VoiceStudioApp(App):
                     lower_name = name.lower()
 
                     if any(w in lower_name for w in [
-                        'female', 'woman', 'irina', 'elena', 'anna', 'svetlana',
+                        'female', 'woman', 'irina', 'elena', 'anna', 'svetlana', 'tatiana',
                         'ru-ru-x-ruf', 'ru-ru-x-dfc', 'en-us-x-sfg', 'en-gb-x-gba'
                     ]):
                         gender = "Женский"
                     elif any(w in lower_name for w in [
-                        'male', 'man', 'artem', 'alex', 'dmitry', 'max',
+                        'male', 'man', 'artem', 'alex', 'aleksandr', 'dmitry', 'max', 'evgeniy',
                         'ru-ru-x-rud', 'ru-ru-x-dmc', 'en-us-x-tpd', 'en-gb-x-gbd'
                     ]):
                         gender = "Мужской"
@@ -619,8 +1082,10 @@ class VoiceStudioApp(App):
                     else:
                         prio = 40
 
+                    base = f"[Офлайн] {lang.upper()} | {name}"
                     offline_items.append({
-                        "label": f"[Офлайн] {lang.upper()} | {name}",
+                        "label": base,
+                        "base_label": base,
                         "type": "offline",
                         "id": name,
                         "lang": lang,
@@ -637,8 +1102,10 @@ class VoiceStudioApp(App):
                 ("ru", "RU"), ("en", "EN"), ("de", "DE"),
                 ("fr", "FR"), ("es", "ES"), ("it", "IT"), ("uk", "UK")
             ]:
+                base = f"[Офлайн] {label_lang} | Системный ({code})"
                 offline_items.append({
-                    "label": f"[Офлайн] {label_lang} | Системный ({code})",
+                    "label": base,
+                    "base_label": base,
                     "type": "offline_locale",
                     "id": code,
                     "lang": code,
@@ -647,8 +1114,10 @@ class VoiceStudioApp(App):
                     "obj": Locale(code),
                 })
         else:
+            base = "[Офлайн] RU | Системный по умолчанию (ru-RU)"
             offline_items.insert(0, {
-                "label": "[Офлайн] RU | Системный по умолчанию (ru-RU)",
+                "label": base,
+                "base_label": base,
                 "type": "offline_locale",
                 "id": "ru-RU-default",
                 "lang": "ru",
@@ -658,11 +1127,18 @@ class VoiceStudioApp(App):
             })
 
         self.all_voices.extend(offline_items)
+        self._refresh_voice_labels()
         self._sort_voices()
         self.apply_filters()
 
     def _sort_voices(self):
-        self.all_voices.sort(key=lambda v: (v.get("priority", 50), v["label"]))
+        self.all_voices.sort(
+            key=lambda v: (
+                0 if v["id"] in self.favorite_ids else 1,
+                v.get("priority", 50),
+                v["label"],
+            )
+        )
 
     def load_edge_voices(self):
         if not HAS_EDGE:
@@ -688,8 +1164,10 @@ class VoiceStudioApp(App):
                 friendly = v.get("FriendlyName", short_name).split("-")[0].strip()
 
                 prio = 0 if lang_code == "ru" else (2 if lang_code == "en" else 5)
+                base = f"[Онлайн] {locale_str} | {friendly} ({gender[0]})"
                 new_items.append({
-                    "label": f"[Онлайн] {locale_str} | {friendly} ({gender[0]})",
+                    "label": base,
+                    "base_label": base,
                     "type": "online",
                     "id": short_name,
                     "lang": lang_code,
@@ -701,6 +1179,7 @@ class VoiceStudioApp(App):
             def _merge(dt):
                 self.edge_note = ""
                 self.all_voices.extend(new_items)
+                self._refresh_voice_labels()
                 self._sort_voices()
                 self.apply_filters()
 
@@ -735,13 +1214,18 @@ class VoiceStudioApp(App):
         labels = [v["label"] for v in result]
         self.voice_spinner.values = labels
         if labels:
+            if not self._restored_voice and self.saved_voice_id:
+                if self._select_voice_by_id(self.saved_voice_id):
+                    self._restored_voice = True
             if self.voice_spinner.text not in labels:
                 self.voice_spinner.text = labels[0]
+            self._update_fav_btn_ui()
             if not self.is_running:
                 note = f" | {self.edge_note}" if self.edge_note else ""
                 self.set_status(f"Голосов: {len(labels)}{note}")
         else:
             self.voice_spinner.text = "Нет голосов по фильтру"
+            self._update_fav_btn_ui()
             if not self.is_running:
                 self.set_status("Измените фильтр или поиск")
 
@@ -759,6 +1243,7 @@ class VoiceStudioApp(App):
 
     def stop_audio(self, *args):
         self.cancel_event.set()
+        self.is_paused = False
         if self.current_sound:
             try:
                 self.current_sound.stop()
@@ -773,6 +1258,7 @@ class VoiceStudioApp(App):
                 pass
         with self.job_lock:
             self.is_running = False
+        self._set_play_btn_mode("play")
         self.set_status("Остановлено", progress=0)
 
     async def _synth_edge_chunk(self, text: str, voice_id: str, rate_str: str, pitch_str: str, out_path: str, retries: int = 3):
@@ -801,7 +1287,21 @@ class VoiceStudioApp(App):
             mp.prepare()
             mp.start()
             while not self.cancel_event.is_set():
-                if not mp.isPlaying():
+                if self.is_paused:
+                    try:
+                        if mp.isPlaying():
+                            mp.pause()
+                    except Exception:
+                        pass
+                    while self.is_paused and not self.cancel_event.is_set():
+                        time.sleep(0.15)
+                    if self.cancel_event.is_set():
+                        break
+                    try:
+                        mp.start()
+                    except Exception:
+                        pass
+                if not mp.isPlaying() and not self.is_paused:
                     break
                 time.sleep(0.15)
         finally:
@@ -817,6 +1317,7 @@ class VoiceStudioApp(App):
 
     def _play_mp3_desktop(self, path: str):
         done_evt = threading.Event()
+        holder = {"snd": None, "pos": 0.0, "paused_flag": False}
 
         def _start(dt):
             if self.cancel_event.is_set():
@@ -836,16 +1337,37 @@ class VoiceStudioApp(App):
                 return
 
             self.current_sound = snd
-            snd.bind(on_stop=lambda inst: done_evt.set())
+            holder["snd"] = snd
+            snd.bind(on_stop=lambda inst: None if holder["paused_flag"] else done_evt.set())
             snd.play()
 
             def _poll(dt2):
-                if self.cancel_event.is_set() or (snd.state == 'stop' and snd.get_pos() == 0):
+                if self.cancel_event.is_set():
+                    done_evt.set()
+                    return False
+                if self.is_paused and not holder["paused_flag"]:
+                    holder["paused_flag"] = True
+                    try:
+                        holder["pos"] = snd.get_pos()
+                        snd.stop()
+                    except Exception:
+                        pass
+                    return True
+                if not self.is_paused and holder["paused_flag"]:
+                    holder["paused_flag"] = False
+                    try:
+                        snd.play()
+                        if holder["pos"] > 0:
+                            snd.seek(holder["pos"])
+                    except Exception:
+                        pass
+                    return True
+                if not holder["paused_flag"] and snd.state == 'stop' and snd.get_pos() == 0:
                     done_evt.set()
                     return False
                 return True
 
-            Clock.schedule_interval(_poll, 0.25)
+            Clock.schedule_interval(_poll, 0.2)
 
         Clock.schedule_once(_start)
         while not done_evt.is_set() and not self.cancel_event.is_set():
@@ -862,6 +1384,11 @@ class VoiceStudioApp(App):
             for idx, chunk in enumerate(chunks):
                 if self.cancel_event.is_set():
                     break
+                while self.is_paused and not self.cancel_event.is_set():
+                    time.sleep(0.15)
+                if self.cancel_event.is_set():
+                    break
+
                 part_path = os.path.join(tdir, f"preview_part_{idx}.mp3")
                 pct = ((idx + 0.5) / total) * 100
                 Clock.schedule_once(
@@ -898,6 +1425,8 @@ class VoiceStudioApp(App):
                 pass
             with self.job_lock:
                 self.is_running = False
+                self.is_paused = False
+            self._set_play_btn_mode("play")
             if not had_error and not self.cancel_event.is_set():
                 Clock.schedule_once(lambda dt: self.set_status("Озвучка завершена", progress=100))
 
@@ -916,10 +1445,16 @@ class VoiceStudioApp(App):
     def _play_chunk_list_android(self, chunks: list[str], voice: dict, speed: float, pitch: float):
         total = len(chunks)
         had_error = False
+        idx = 0
         try:
-            for idx, chunk in enumerate(chunks):
+            while idx < total:
                 if self.cancel_event.is_set():
                     break
+                if self.is_paused:
+                    time.sleep(0.15)
+                    continue
+
+                chunk = chunks[idx]
                 pct = ((idx + 1) / total) * 100
                 Clock.schedule_once(
                     lambda dt, i=idx, t=total, p=pct: self.set_status(
@@ -970,11 +1505,19 @@ class VoiceStudioApp(App):
                 time.sleep(0.35)
                 max_wait = max(3.0, min(60.0, len(chunk) / (6.0 * max(0.5, speed))))
                 waited = 0.35
+                paused_mid_chunk = False
                 while waited < max_wait and not self.cancel_event.is_set():
+                    if self.is_paused:
+                        Clock.schedule_once(lambda dt: self.tts.stop())
+                        paused_mid_chunk = True
+                        break
                     if not self.tts.isSpeaking():
                         break
                     time.sleep(0.2)
                     waited += 0.2
+
+                if not paused_mid_chunk:
+                    idx += 1
 
         except Exception as e:
             had_error = True
@@ -982,15 +1525,12 @@ class VoiceStudioApp(App):
         finally:
             with self.job_lock:
                 self.is_running = False
+                self.is_paused = False
+            self._set_play_btn_mode("play")
             if not had_error and not self.cancel_event.is_set():
                 Clock.schedule_once(lambda dt: self.set_status("Офлайн озвучка завершена", progress=100))
 
-    def speak_text(self, *args):
-        text = self.text_input.text.strip()
-        if not text:
-            self.set_status("Введите текст для озвучки")
-            return
-
+    def _start_speaking_text(self, text: str):
         voice = self.get_selected_voice()
         if not voice:
             self.set_status("Голос не выбран")
@@ -1001,6 +1541,7 @@ class VoiceStudioApp(App):
                 self.set_status("Уже выполняется задача. Нажмите Стоп при необходимости.")
                 return
             self.is_running = True
+            self.is_paused = False
             self.cancel_event.clear()
 
         chunks = split_text_for_tts(text, max_chars=2000)
@@ -1013,6 +1554,7 @@ class VoiceStudioApp(App):
                     self.is_running = False
                 self.set_status(f"edge-tts не установлен: {EDGE_IMPORT_ERR}" if EDGE_IMPORT_ERR else "Модуль edge-tts не установлен")
                 return
+            self._set_play_btn_mode("pause")
             rate_str = format_edge_rate(speed)
             pitch_str = format_edge_pitch(pitch)
             threading.Thread(
@@ -1021,6 +1563,7 @@ class VoiceStudioApp(App):
                 daemon=True
             ).start()
         elif platform == 'android' and self.tts and self.tts_ready:
+            self._set_play_btn_mode("pause")
             threading.Thread(
                 target=self._play_chunk_list_android,
                 args=(chunks, voice, speed, pitch),
@@ -1030,6 +1573,38 @@ class VoiceStudioApp(App):
             with self.job_lock:
                 self.is_running = False
             self.set_status("Офлайн Android TTS доступен только на Android")
+
+    def speak_or_pause(self, *args):
+        with self.job_lock:
+            running = self.is_running
+
+        if running:
+            if self.is_paused:
+                self.is_paused = False
+                self._set_play_btn_mode("pause")
+                self.set_status("Воспроизведение продолжено")
+            else:
+                self.is_paused = True
+                self._set_play_btn_mode("resume")
+                self.set_status("Пауза (нажмите Продолжить)")
+            return
+
+        text = self.text_input.text.strip()
+        if not text:
+            self.set_status("Введите текст для озвучки")
+            return
+        self._start_speaking_text(text)
+
+    def test_selected_voice(self, *args):
+        if self.is_running:
+            self.set_status("Остановите текущую озвучку перед тестом")
+            return
+        v = self.get_selected_voice()
+        if not v:
+            self.set_status("Голос не выбран")
+            return
+        sample = "Привет! Это тестовая проверка голоса." if v["lang"] == "ru" else "Hello! This is a voice test."
+        self._start_speaking_text(sample)
 
     def save_audio_file(self, *args):
         text = self.text_input.text.strip()
@@ -1047,6 +1622,7 @@ class VoiceStudioApp(App):
                 self.set_status("Уже выполняется задача...")
                 return
             self.is_running = True
+            self.is_paused = False
             self.cancel_event.clear()
 
         chunks = split_text_for_tts(text, max_chars=2200)
@@ -1105,7 +1681,7 @@ class VoiceStudioApp(App):
 
             Clock.schedule_once(lambda dt: self.set_status("Склейка MP3 и экспорт...", progress=92))
             concat_mp3_files(part_paths, merged_path)
-            saved_info = self._export_to_downloads(merged_path, filename, "audio/mpeg")
+            saved_info, _ = self._export_to_downloads(merged_path, filename, "audio/mpeg", remember_audio=True)
             Clock.schedule_once(lambda dt, info=saved_info: self._on_save_done(True, info))
         except Exception as e:
             Clock.schedule_once(lambda dt, err=str(e): self._on_save_done(False, err))
@@ -1197,7 +1773,7 @@ class VoiceStudioApp(App):
 
             Clock.schedule_once(lambda dt: self.set_status("Склейка WAV и экспорт...", progress=92))
             concat_wav_files(part_paths, merged_path)
-            saved_info = self._export_to_downloads(merged_path, filename, "audio/wav")
+            saved_info, _ = self._export_to_downloads(merged_path, filename, "audio/wav", remember_audio=True)
             Clock.schedule_once(lambda dt, info=saved_info: self._on_save_done(True, info))
         except Exception as e:
             Clock.schedule_once(lambda dt, err=str(e): self._on_save_done(False, err))
@@ -1211,7 +1787,7 @@ class VoiceStudioApp(App):
             with self.job_lock:
                 self.is_running = False
 
-    def _export_to_downloads(self, src_path: str, filename: str, mime_type: str) -> str:
+    def _export_to_downloads(self, src_path: str, filename: str, mime_type: str, remember_audio: bool = True):
         if platform != 'android':
             candidates = [
                 "/storage/emulated/0/Download",
@@ -1221,7 +1797,10 @@ class VoiceStudioApp(App):
             os.makedirs(downloads_dir, exist_ok=True)
             dst_path = os.path.join(downloads_dir, filename)
             shutil.copy2(src_path, dst_path)
-            return dst_path
+            if remember_audio:
+                self.last_saved_local_path = dst_path
+                self.last_saved_mime = mime_type
+            return dst_path, None
 
         sdk_int = BuildVersion.SDK_INT
         context = PythonActivity.mActivity
@@ -1257,7 +1836,10 @@ class VoiceStudioApp(App):
             finally:
                 out_stream.close()
 
-            return f"Загрузки/{filename}"
+            if remember_audio:
+                self.last_saved_android_uri = uri
+                self.last_saved_mime = mime_type
+            return f"Загрузки/{filename}", uri
         else:
             dl_dir = Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_DOWNLOADS
@@ -1265,7 +1847,37 @@ class VoiceStudioApp(App):
             os.makedirs(dl_dir, exist_ok=True)
             dst_path = os.path.join(dl_dir, filename)
             shutil.copy2(src_path, dst_path)
-            return dst_path
+            if remember_audio:
+                self.last_saved_local_path = dst_path
+                self.last_saved_mime = mime_type
+            return dst_path, None
+
+    def share_last_audio(self, *args):
+        if platform != 'android':
+            if self.last_saved_local_path:
+                self.set_status(f"Файл: {self.last_saved_local_path}")
+            else:
+                self.set_status("Сначала сохраните аудио")
+            return
+
+        if self.last_saved_android_uri is None and not self.last_saved_local_path:
+            self.set_status("Сначала нажмите 'Сохранить', затем 'Поделиться'")
+            return
+
+        try:
+            share_uri = self.last_saved_android_uri
+            if share_uri is None and self.last_saved_local_path:
+                share_uri = Uri.fromFile(File(self.last_saved_local_path))
+
+            intent = Intent(Intent.ACTION_SEND)
+            intent.setType(self.last_saved_mime or "audio/*")
+            intent.putExtra(Intent.EXTRA_STREAM, cast('android.os.Parcelable', share_uri))
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            chooser = Intent.createChooser(intent, "Поделиться аудио")
+            PythonActivity.mActivity.startActivity(chooser)
+        except Exception as e:
+            clean_err = str(e).replace("JVM exception occurred: ", "")
+            self.set_status(f"Ошибка отправки: {clean_err}")
 
     def _on_save_done(self, ok: bool, info: str):
         if ok:
@@ -1294,11 +1906,11 @@ class VoiceStudioApp(App):
             self.set_status(f"Ошибка запуска микрофона: {e}")
 
     def on_activity_result(self, request_code, result_code, data):
-        if request_code == self.REQ_CODE_OPEN_TXT:
+        if request_code == self.REQ_CODE_OPEN_BOOK:
             if result_code == -1 and data is not None:
                 uri = data.getData()
                 if uri is not None:
-                    self._load_txt_from_android_uri(uri)
+                    self._load_book_from_android_uri(uri)
                 else:
                     Clock.schedule_once(lambda dt: self.set_status("Файл не выбран"))
             else:
