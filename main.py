@@ -50,6 +50,7 @@ if platform == 'android':
     from jnius import autoclass, PythonJavaClass, java_method, cast
     from android import activity
     from android.permissions import request_permissions, Permission
+    from android.runnable import run_on_ui_thread
 
     PythonActivity = autoclass('org.kivy.android.PythonActivity')
     TextToSpeech = autoclass('android.speech.tts.TextToSpeech')
@@ -65,6 +66,18 @@ if platform == 'android':
     MediaPlayer = autoclass('android.media.MediaPlayer')
     JavaString = autoclass('java.lang.String')
     HashMap = autoclass('java.util.HashMap')
+    LayoutParams = autoclass('android.view.WindowManager$LayoutParams')
+
+    @run_on_ui_thread
+    def _apply_keep_screen_on(activity_obj, enable: bool):
+        try:
+            win = activity_obj.getWindow()
+            if enable:
+                win.addFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else:
+                win.clearFlags(LayoutParams.FLAG_KEEP_SCREEN_ON)
+        except Exception:
+            pass
 
     class TTSListener(PythonJavaClass):
         __javainterfaces__ = ['android/speech/tts/TextToSpeech$OnInitListener']
@@ -680,6 +693,13 @@ class VoiceStudioApp(App):
         threading.Thread(target=self.load_edge_voices, daemon=True).start()
         return root
 
+    def _set_keep_screen_on(self, enable: bool):
+        if platform == 'android':
+            _apply_keep_screen_on(PythonActivity.mActivity, enable)
+
+    def on_stop(self):
+        self._set_keep_screen_on(False)
+
     def _config_path(self) -> str:
         base = self.user_data_dir
         os.makedirs(base, exist_ok=True)
@@ -1245,6 +1265,7 @@ class VoiceStudioApp(App):
     def stop_audio(self, *args):
         self.cancel_event.set()
         self.is_paused = False
+        self._set_keep_screen_on(False)
         if self.current_sound:
             try:
                 self.current_sound.stop()
@@ -1427,6 +1448,7 @@ class VoiceStudioApp(App):
             with self.job_lock:
                 self.is_running = False
                 self.is_paused = False
+            self._set_keep_screen_on(False)
             self._set_play_btn_mode("play")
             if not had_error and not self.cancel_event.is_set():
                 Clock.schedule_once(lambda dt: self.set_status("Озвучка завершена", progress=100))
@@ -1537,6 +1559,7 @@ class VoiceStudioApp(App):
             with self.job_lock:
                 self.is_running = False
                 self.is_paused = False
+            self._set_keep_screen_on(False)
             self._set_play_btn_mode("play")
             if not had_error and not self.cancel_event.is_set():
                 Clock.schedule_once(lambda dt: self.set_status("Офлайн озвучка завершена", progress=100))
@@ -1565,6 +1588,7 @@ class VoiceStudioApp(App):
                     self.is_running = False
                 self.set_status(f"edge-tts не установлен: {EDGE_IMPORT_ERR}" if EDGE_IMPORT_ERR else "Модуль edge-tts не установлен")
                 return
+            self._set_keep_screen_on(True)
             self._set_play_btn_mode("pause")
             rate_str = format_edge_rate(speed)
             pitch_str = format_edge_pitch(pitch)
@@ -1574,6 +1598,7 @@ class VoiceStudioApp(App):
                 daemon=True
             ).start()
         elif platform == 'android' and self.tts and self.tts_ready:
+            self._set_keep_screen_on(True)
             self._set_play_btn_mode("pause")
             threading.Thread(
                 target=self._play_chunk_list_android,
@@ -1592,10 +1617,12 @@ class VoiceStudioApp(App):
         if running:
             if self.is_paused:
                 self.is_paused = False
+                self._set_keep_screen_on(True)
                 self._set_play_btn_mode("pause")
                 self.set_status("Воспроизведение продолжено")
             else:
                 self.is_paused = True
+                self._set_keep_screen_on(False)
                 self._set_play_btn_mode("resume")
                 self.set_status("Пауза (нажмите Продолжить)")
             return
@@ -1646,6 +1673,7 @@ class VoiceStudioApp(App):
                     self.is_running = False
                 self.set_status(f"edge-tts недоступен: {EDGE_IMPORT_ERR}" if EDGE_IMPORT_ERR else "edge-tts не установлен")
                 return
+            self._set_keep_screen_on(True)
             rate_str = format_edge_rate(speed)
             pitch_str = format_edge_pitch(pitch)
             filename = make_safe_filename(text, "mp3")
@@ -1655,6 +1683,7 @@ class VoiceStudioApp(App):
                 daemon=True
             ).start()
         elif platform == 'android' and self.tts and self.tts_ready:
+            self._set_keep_screen_on(True)
             filename = make_safe_filename(text, "wav")
             threading.Thread(
                 target=self._save_android_long_wav,
@@ -1709,6 +1738,7 @@ class VoiceStudioApp(App):
                 pass
             with self.job_lock:
                 self.is_running = False
+            self._set_keep_screen_on(False)
 
     def _save_android_long_wav(self, chunks: list[str], voice: dict, speed: float, pitch: float, filename: str):
         tdir = self._temp_dir()
@@ -1801,6 +1831,7 @@ class VoiceStudioApp(App):
                         pass
             with self.job_lock:
                 self.is_running = False
+            self._set_keep_screen_on(False)
 
     def _export_to_downloads(self, src_path: str, filename: str, mime_type: str, remember_audio: bool = True):
         if platform != 'android':
