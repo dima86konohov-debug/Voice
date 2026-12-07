@@ -261,7 +261,7 @@ class VoiceStudioApp(App):
         )
 
         # Верхняя строка статуса и счётчика символов
-        top_info = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
+        top_info = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
         self.status_lbl = Label(
             text="Загрузка голосов...",
             halign='left',
@@ -414,7 +414,6 @@ class VoiceStudioApp(App):
         btn_row2.add_widget(stop_btn)
         root.add_widget(btn_row2)
 
-        # Быстрые базовые онлайн-голоса сразу при старте (если edge-tts доступен)
         if HAS_EDGE:
             self._add_default_online_voices()
 
@@ -902,6 +901,18 @@ class VoiceStudioApp(App):
             if not had_error and not self.cancel_event.is_set():
                 Clock.schedule_once(lambda dt: self.set_status("Озвучка завершена", progress=100))
 
+    def _select_android_voice(self, voice: dict) -> int:
+        if voice["type"] == "offline" and voice["obj"] is not None:
+            v_code = self.tts.setVoice(voice["obj"])
+            if v_code != TextToSpeech.SUCCESS:
+                loc = voice["obj"].getLocale()
+                if loc is not None:
+                    v_code = self.tts.setLanguage(loc)
+            return v_code
+        elif voice["type"] == "offline_locale" and voice["obj"] is not None:
+            return self.tts.setLanguage(voice["obj"])
+        return 0
+
     def _play_chunk_list_android(self, chunks: list[str], voice: dict, speed: float, pitch: float):
         total = len(chunks)
         had_error = False
@@ -917,22 +928,34 @@ class VoiceStudioApp(App):
                 )
 
                 speak_done = threading.Event()
-                speak_res = {"code": -1}
+                speak_res = {"code": -1, "v_code": 0, "eng": "", "err": ""}
 
                 def _trigger_speak(dt, txt=chunk, i=idx):
                     try:
+                        try:
+                            speak_res["eng"] = str(self.tts.getDefaultEngine())
+                        except Exception:
+                            pass
                         self.tts.setSpeechRate(float(speed))
                         self.tts.setPitch(float(pitch))
-                        if voice["type"] == "offline" and voice["obj"] is not None:
-                            self.tts.setVoice(voice["obj"])
-                        elif voice["type"] == "offline_locale" and voice["obj"] is not None:
-                            self.tts.setLanguage(voice["obj"])
+                        speak_res["v_code"] = self._select_android_voice(voice)
                         utt_id = f"utt_{i}_{int(time.time() * 1000)}"
-                        speak_res["code"] = self.tts.speak(
-                            txt, TextToSpeech.QUEUE_FLUSH, Bundle(), utt_id
-                        )
-                    except Exception:
-                        speak_res["code"] = -1
+                        try:
+                            speak_res["code"] = self.tts.speak(
+                                txt, TextToSpeech.QUEUE_FLUSH, None, utt_id
+                            )
+                        except Exception:
+                            try:
+                                speak_res["code"] = self.tts.speak(
+                                    txt, TextToSpeech.QUEUE_FLUSH, Bundle(), utt_id
+                                )
+                            except Exception:
+                                speak_res["code"] = self.tts.speak(
+                                    txt, TextToSpeech.QUEUE_FLUSH, None
+                                )
+                    except Exception as e:
+                        speak_res["code"] = -99
+                        speak_res["err"] = str(e).replace("JVM exception occurred: ", "")
                     finally:
                         speak_done.set()
 
@@ -940,7 +963,9 @@ class VoiceStudioApp(App):
                 speak_done.wait(timeout=5.0)
 
                 if speak_res["code"] != TextToSpeech.SUCCESS:
-                    raise RuntimeError("Офлайн голос недоступен. Выберите [Онлайн] или -local голос")
+                    raise RuntimeError(
+                        f"eng={speak_res['eng']} v={speak_res['v_code']} s={speak_res['code']} {speak_res['err']}".strip()
+                    )
 
                 time.sleep(0.35)
                 max_wait = max(3.0, min(60.0, len(chunk) / (6.0 * max(0.5, speed))))
@@ -1119,16 +1144,34 @@ class VoiceStudioApp(App):
                     )
                 )
 
-                def _trigger_synth(dt, txt=chunk, out_p=part_path):
-                    self.tts.setSpeechRate(float(speed))
-                    self.tts.setPitch(float(pitch))
-                    if voice["type"] == "offline" and voice["obj"] is not None:
-                        self.tts.setVoice(voice["obj"])
-                    elif voice["type"] == "offline_locale" and voice["obj"] is not None:
-                        self.tts.setLanguage(voice["obj"])
-                    self.tts.synthesizeToFile(txt, Bundle(), File(out_p), f"save_{int(time.time() * 1000)}")
+                syn_done = threading.Event()
+                syn_res = {"code": -1, "err": ""}
+
+                def _trigger_synth(dt, txt=chunk, out_p=part_path, i=idx):
+                    try:
+                        self.tts.setSpeechRate(float(speed))
+                        self.tts.setPitch(float(pitch))
+                        self._select_android_voice(voice)
+                        utt_id = f"save_{i}_{int(time.time() * 1000)}"
+                        try:
+                            syn_res["code"] = self.tts.synthesizeToFile(
+                                txt, None, File(out_p), utt_id
+                            )
+                        except Exception:
+                            syn_res["code"] = self.tts.synthesizeToFile(
+                                txt, Bundle(), File(out_p), utt_id
+                            )
+                    except Exception as e:
+                        syn_res["code"] = -99
+                        syn_res["err"] = str(e).replace("JVM exception occurred: ", "")
+                    finally:
+                        syn_done.set()
 
                 Clock.schedule_once(_trigger_synth)
+                syn_done.wait(timeout=5.0)
+
+                if syn_res["code"] != TextToSpeech.SUCCESS:
+                    raise RuntimeError(f"synthesizeToFile={syn_res['code']} {syn_res['err']}".strip())
 
                 ready = False
                 prev_size = -1
