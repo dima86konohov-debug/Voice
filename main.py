@@ -63,6 +63,8 @@ if platform == 'android':
     BuildVersion = autoclass('android.os.Build$VERSION')
     Bundle = autoclass('android.os.Bundle')
     MediaPlayer = autoclass('android.media.MediaPlayer')
+    JavaString = autoclass('java.lang.String')
+    HashMap = autoclass('java.util.HashMap')
 
     class TTSListener(PythonJavaClass):
         __javainterfaces__ = ['android/speech/tts/TextToSpeech$OnInitListener']
@@ -235,7 +237,6 @@ def _parse_fb2_bytes(raw: bytes) -> str:
     except Exception:
         pass
 
-    # Резервный разбор, если XML повреждён
     no_bin = re.sub(r'<binary\b[^>]*>.*?</binary>', '', xml_str, flags=re.DOTALL | re.IGNORECASE)
     extractor = _SimpleHTMLTextExtractor()
     extractor.feed(no_bin)
@@ -456,7 +457,7 @@ class VoiceStudioApp(App):
         )
 
         # Статус и счётчик символов/времени
-        top_info = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        top_info = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
         self.status_lbl = Label(
             text="Загрузка голосов...",
             halign='left',
@@ -1442,6 +1443,28 @@ class VoiceStudioApp(App):
             return self.tts.setLanguage(voice["obj"])
         return 0
 
+    def _android_speak(self, txt: str, utt_id: str) -> int:
+        cs_txt = cast('java.lang.CharSequence', JavaString(txt))
+        try:
+            return self.tts.speak(cs_txt, TextToSpeech.QUEUE_FLUSH, Bundle(), utt_id)
+        except Exception:
+            try:
+                return self.tts.speak(cs_txt, TextToSpeech.QUEUE_FLUSH, None, utt_id)
+            except Exception:
+                return self.tts.speak(txt, TextToSpeech.QUEUE_FLUSH, None)
+
+    def _android_synthesize_to_file(self, txt: str, out_p: str, utt_id: str) -> int:
+        cs_txt = cast('java.lang.CharSequence', JavaString(txt))
+        try:
+            return self.tts.synthesizeToFile(cs_txt, Bundle(), File(out_p), utt_id)
+        except Exception:
+            try:
+                return self.tts.synthesizeToFile(cs_txt, None, File(out_p), utt_id)
+            except Exception:
+                hm = HashMap()
+                hm.put("utteranceId", utt_id)
+                return self.tts.synthesizeToFile(txt, hm, out_p)
+
     def _play_chunk_list_android(self, chunks: list[str], voice: dict, speed: float, pitch: float):
         total = len(chunks)
         had_error = False
@@ -1475,19 +1498,7 @@ class VoiceStudioApp(App):
                         self.tts.setPitch(float(pitch))
                         speak_res["v_code"] = self._select_android_voice(voice)
                         utt_id = f"utt_{i}_{int(time.time() * 1000)}"
-                        try:
-                            speak_res["code"] = self.tts.speak(
-                                txt, TextToSpeech.QUEUE_FLUSH, None, utt_id
-                            )
-                        except Exception:
-                            try:
-                                speak_res["code"] = self.tts.speak(
-                                    txt, TextToSpeech.QUEUE_FLUSH, Bundle(), utt_id
-                                )
-                            except Exception:
-                                speak_res["code"] = self.tts.speak(
-                                    txt, TextToSpeech.QUEUE_FLUSH, None
-                                )
+                        speak_res["code"] = self._android_speak(txt, utt_id)
                     except Exception as e:
                         speak_res["code"] = -99
                         speak_res["err"] = str(e).replace("JVM exception occurred: ", "")
@@ -1729,14 +1740,7 @@ class VoiceStudioApp(App):
                         self.tts.setPitch(float(pitch))
                         self._select_android_voice(voice)
                         utt_id = f"save_{i}_{int(time.time() * 1000)}"
-                        try:
-                            syn_res["code"] = self.tts.synthesizeToFile(
-                                txt, None, File(out_p), utt_id
-                            )
-                        except Exception:
-                            syn_res["code"] = self.tts.synthesizeToFile(
-                                txt, Bundle(), File(out_p), utt_id
-                            )
+                        syn_res["code"] = self._android_synthesize_to_file(txt, out_p, utt_id)
                     except Exception as e:
                         syn_res["code"] = -99
                         syn_res["err"] = str(e).replace("JVM exception occurred: ", "")
@@ -1760,8 +1764,13 @@ class VoiceStudioApp(App):
                         if sz > 100 and sz == prev_size:
                             stable_count += 1
                             if stable_count >= 2:
-                                ready = True
-                                break
+                                try:
+                                    with wave.open(part_path, "rb") as wchk:
+                                        if wchk.getnframes() > 0:
+                                            ready = True
+                                            break
+                                except Exception:
+                                    pass
                         else:
                             stable_count = 0
                         prev_size = sz
