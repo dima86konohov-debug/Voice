@@ -399,7 +399,7 @@ def concat_wav_files(part_paths: list[str], out_path: str):
     if not part_paths:
         raise ValueError("Нет WAV-файлов для объединения")
     if len(part_paths) == 1:
-        shutil.copy2(part_paths[0], out_path)
+        shutil.copyfile(part_paths[0], out_path)
         return
 
     with wave.open(part_paths[0], "rb") as first:
@@ -411,7 +411,7 @@ def concat_wav_files(part_paths: list[str], out_path: str):
             if w.getparams()[:3] == params[:3]:
                 frames.append(w.readframes(w.getnframes()))
             else:
-                shutil.copy2(part_paths[0], out_path)
+                shutil.copyfile(part_paths[0], out_path)
                 return
 
     with wave.open(out_path, "wb") as out:
@@ -457,12 +457,12 @@ class VoiceStudioApp(App):
         )
 
         # Статус и счётчик символов/времени
-        top_info = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        top_info = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(6))
         self.status_lbl = Label(
             text="Загрузка голосов...",
             halign='left',
             valign='middle',
-            font_size=sp(12),
+            font_size=sp(11.5),
             color=(0.78, 0.84, 0.93, 1),
             size_hint_x=0.66,
         )
@@ -822,7 +822,7 @@ class VoiceStudioApp(App):
 
         def _worker():
             tdir = self._temp_dir()
-            tmp_path = os.path.join(tdir, f"tmp_{filename}")
+            tmp_path = os.path.join(tdir, f"tmp_{int(time.time() * 1000)}.txt")
             try:
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     f.write(txt)
@@ -1671,7 +1671,7 @@ class VoiceStudioApp(App):
         asyncio.set_event_loop(loop)
         tdir = self._temp_dir()
         part_paths: list[str] = []
-        merged_path = os.path.join(tdir, f"merged_{filename}")
+        merged_path = os.path.join(tdir, f"merged_tmp_{int(time.time() * 1000)}.mp3")
         total = len(chunks)
 
         try:
@@ -1713,7 +1713,7 @@ class VoiceStudioApp(App):
     def _save_android_long_wav(self, chunks: list[str], voice: dict, speed: float, pitch: float, filename: str):
         tdir = self._temp_dir()
         part_paths: list[str] = []
-        merged_path = os.path.join(tdir, f"merged_{filename}")
+        merged_path = os.path.join(tdir, f"merged_tmp_{int(time.time() * 1000)}.wav")
         total = len(chunks)
 
         try:
@@ -1780,9 +1780,15 @@ class VoiceStudioApp(App):
                     raise RuntimeError(f"Таймаут синтеза фрагмента {idx + 1}")
                 part_paths.append(part_path)
 
-            Clock.schedule_once(lambda dt: self.set_status("Склейка WAV и экспорт...", progress=92))
-            concat_wav_files(part_paths, merged_path)
-            saved_info, _ = self._export_to_downloads(merged_path, filename, "audio/wav", remember_audio=True)
+            if len(part_paths) == 1:
+                Clock.schedule_once(lambda dt: self.set_status("Экспорт WAV в Загрузки...", progress=92))
+                src_for_export = part_paths[0]
+            else:
+                Clock.schedule_once(lambda dt: self.set_status("Склейка WAV и экспорт...", progress=92))
+                concat_wav_files(part_paths, merged_path)
+                src_for_export = merged_path
+
+            saved_info, _ = self._export_to_downloads(src_for_export, filename, "audio/wav", remember_audio=True)
             Clock.schedule_once(lambda dt, info=saved_info: self._on_save_done(True, info))
         except Exception as e:
             Clock.schedule_once(lambda dt, err=str(e): self._on_save_done(False, err))
@@ -1805,7 +1811,7 @@ class VoiceStudioApp(App):
             downloads_dir = candidates[0] if os.path.exists("/storage/emulated/0/Download") else candidates[1]
             os.makedirs(downloads_dir, exist_ok=True)
             dst_path = os.path.join(downloads_dir, filename)
-            shutil.copy2(src_path, dst_path)
+            shutil.copyfile(src_path, dst_path)
             if remember_audio:
                 self.last_saved_local_path = dst_path
                 self.last_saved_mime = mime_type
@@ -1855,7 +1861,7 @@ class VoiceStudioApp(App):
             ).getAbsolutePath()
             os.makedirs(dl_dir, exist_ok=True)
             dst_path = os.path.join(dl_dir, filename)
-            shutil.copy2(src_path, dst_path)
+            shutil.copyfile(src_path, dst_path)
             if remember_audio:
                 self.last_saved_local_path = dst_path
                 self.last_saved_mime = mime_type
